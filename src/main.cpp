@@ -1,14 +1,22 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <math.h>
+#include <time.h>
 #include "pins.h"
 #include "display_config.h"
+#include "app_config.h"
+#include "location_service.h"
+#include "web_portal.h"
 
 // =========================================================================
-// OBJETOS GRÁFICOS (LovyanGFX)
+// OBJETOS GLOBAIS
 // =========================================================================
 LGFX tft;
 LGFX_Sprite canvas(&tft);
+
+AppConfig appConfig;
+LocationService locationService;
+WebPortal webPortal;
 
 // =========================================================================
 // ESTADOS E MODOS DO SISTEMA
@@ -19,6 +27,7 @@ enum AppScreen : uint8_t {
     SCREEN_WEATHER,
     SCREEN_LORA,
     SCREEN_AUDIT,
+    SCREEN_CONFIG,
     SCREEN_COUNT
 };
 
@@ -30,27 +39,26 @@ enum SophiaMood : uint8_t {
 };
 
 const char* SCREEN_NAMES[SCREEN_COUNT] = {
-    "SOPHIA", "RADAR", "CLIMA", "LORA", "NET/BLE"
+    "SOPHIA", "RADAR", "CLIMA", "LORA", "NET/BLE", "CONFIG"
 };
 
 // Paleta RGB565
-constexpr uint16_t COL_BG      = 0x0841; // Azul-noite muito escuro
-constexpr uint16_t COL_CYAN    = 0x07FF; // Ciano Sophia (Calma)
-constexpr uint16_t COL_PINK    = 0xF81F; // Rosa suave (Carinho)
-constexpr uint16_t COL_GOLD    = 0xFEA0; // Dourado (Curiosa / Alerta)
-constexpr uint16_t COL_BLUE    = 0x3A5F; // Azul calmo (Sonolenta)
-constexpr uint16_t COL_GREEN   = 0x07E8; // Verde radar
-constexpr uint16_t COL_DIM     = 0x31A6; // Cinza discreto HUD
+constexpr uint16_t COL_BG      = 0x0841;
+constexpr uint16_t COL_CYAN    = 0x07FF;
+constexpr uint16_t COL_PINK    = 0xF81F;
+constexpr uint16_t COL_GOLD    = 0xFEA0;
+constexpr uint16_t COL_BLUE    = 0x3A5F;
+constexpr uint16_t COL_GREEN   = 0x07E8;
+constexpr uint16_t COL_DIM     = 0x31A6;
 constexpr uint16_t COL_WHITE   = 0xFFFF;
 
-// Estado global da UI
 AppScreen currentScreen = SCREEN_SOPHIA;
 SophiaMood currentMood  = MOOD_CALM;
 
 uint8_t brightnessLevels[3] = {240, 140, 55};
 uint8_t brightnessIdx = 0;
 
-// Controle de animação da Sophia
+// Animação da Sophia
 float eyeOffsetX = 0.0f, eyeOffsetY = 0.0f;
 float targetEyeX = 0.0f, targetEyeY = 0.0f;
 uint32_t nextLookMs     = 0;
@@ -60,23 +68,41 @@ bool isBlinking         = false;
 uint32_t moodResetMs    = 0;
 uint32_t lastActivityMs = 0;
 
-// Controle de toque com debounce
+// Toque capacitivo
 bool touchWasDown     = false;
 uint32_t touchDownMs  = 0;
 int16_t lastTouchX    = 120;
 int16_t lastTouchY    = 120;
 
-// Leitura periódica de bateria e relógio
+// Bateria, RTC e NTP
 float batteryVolts    = 0.0f;
 int batteryPercent    = 100;
 char rtcTimeStr[8]    = "--:--";
 uint32_t lastStatusMs = 0;
+bool ntpWaiting       = false;
 
 // =========================================================================
-// UTILITÁRIOS DE HARDWARE (RTC, BATERIA E TOQUE)
+// HARDWARE: RTC (PCF8563), BATERIA E TOQUE
 // =========================================================================
 static uint8_t bcdToDec(uint8_t val) {
     return ((val >> 4) * 10) + (val & 0x0F);
+}
+
+static uint8_t decToBcd(uint8_t val) {
+    return ((val / 10) << 4) | (val % 10);
+}
+
+void writeRTC(const struct tm &t) {
+    Wire.beginTransmission(I2C_ADDR_RTC);
+    Wire.write(0x02);
+    Wire.write(decToBcd(t.tm_sec) & 0x7F); // Limpa bit VL
+    Wire.write(decToBcd(t.tm_min) & 0x7F);
+    Wire.write(decToBcd(t.tm_hour) & 0x3F);
+    Wire.write(decToBcd(t.tm_mday) & 0x3F);
+    Wire.write(t.tm_wday & 0x07);
+    Wire.write(decToBcd(t.tm_mon + 1) & 0x1F);
+    Wire.write(decToBcd((t.tm_year + 1900) % 100));
+    Wire.endTransmission();
 }
 
 void updateRTC() {
@@ -94,6 +120,32 @@ void updateRTC() {
             snprintf(rtcTimeStr, sizeof(rtcTimeStr), "%02u:%02u", hr, min);
         } else {
             strcpy(rtcTimeStr, "00:00");
+        }
+    }
+}
+
+void handleNetworkServices() {
+    if (webPortal.consumeNtpTrigger()) {
+        // Inicia sincronização NTP não bloqueante
+        configTime(appConfig.tzOffsetHours * 3600L, 0, "a.st1.ntp.br", "pool.ntp.org");
+        ntpWaiting = true;
+        Serial.println("[NTP] Aguardando sincronizacao de horario...");
+
+        // Busca geolocalização por IP caso ainda não tenha sido feita
+        if (!locationService.hasIpAttempted()) {
+            locationService.fetchByIP();
+        }
+    }
+
+    if (ntpWaiting) {
+        time_t now = time(nullptr);
+        if (now > 1700000000L) {
+            struct tm tmNow;
+            localtime_r(&now, &tmNow);
+            writeRTC(tmNow);
+            updateRTC();
+            ntpWaiting = false;
+            Serial.printf("[RTC] Horario atualizado via NTP: %02d:%02d\n", tmNow.tm_hour, tmNow.tm_min);
         }
     }
 }
@@ -141,31 +193,26 @@ void handleTouch() {
 
         if (dur < 25) return;
 
-        Serial.printf("[TOUCH] x=%d, y=%d\n", lastTouchX, lastTouchY);
-
-        // Topo da tela: alterna brilho
+        // Topo: alterna brilho
         if (lastTouchY < 60) {
             brightnessIdx = (brightnessIdx + 1) % 3;
             tft.setBrightness(brightnessLevels[brightnessIdx]);
-            Serial.printf("[UI] Brilho: %u\n", brightnessLevels[brightnessIdx]);
             return;
         }
 
         // Borda esquerda: tela anterior
         if (lastTouchX < 65) {
             currentScreen = (AppScreen)((currentScreen + SCREEN_COUNT - 1) % SCREEN_COUNT);
-            Serial.printf("[UI] Tela: %s\n", SCREEN_NAMES[currentScreen]);
             return;
         }
 
         // Borda direita: próxima tela
         if (lastTouchX > 175) {
             currentScreen = (AppScreen)((currentScreen + 1) % SCREEN_COUNT);
-            Serial.printf("[UI] Tela: %s\n", SCREEN_NAMES[currentScreen]);
             return;
         }
 
-        // Centro: carinho na Sophia
+        // Centro: ação da tela atual
         if (currentScreen == SCREEN_SOPHIA) {
             if (currentMood == MOOD_SLEEPY) {
                 currentMood = MOOD_CURIOUS;
@@ -176,13 +223,17 @@ void handleTouch() {
             }
             targetEyeX = 0;
             targetEyeY = 0;
-            Serial.println("[SOPHIA] Reacao ao toque!");
+        } else if (currentScreen == SCREEN_CONFIG) {
+            // Força abertura do portal Sophia-Setup sob demanda
+            if (webPortal.getState() != NET_PORTAL_AP) {
+                webPortal.startAP();
+            }
         }
     }
 }
 
 // =========================================================================
-// MOTOR DE EXPRESSÕES DA SOPHIA (TAMAGOTCHI)
+// MOTOR DE EXPRESSÕES DA SOPHIA
 // =========================================================================
 uint16_t getMoodColor() {
     switch (currentMood) {
@@ -229,40 +280,38 @@ void updateSophiaAnimation() {
 }
 
 void drawHUD(uint16_t accent) {
-    // Anel sutil externo
     canvas.drawCircle(120, 120, 117, COL_DIM);
     canvas.drawCircle(120, 120, 118, COL_DIM);
 
-    // Arco de bateria no topo (270° = 12 horas no LovyanGFX)
+    // Arco de bateria no topo
     int batAngle = map(batteryPercent, 0, 100, 4, 56);
     uint16_t batCol = (batteryPercent > 25) ? accent : TFT_RED;
     canvas.fillArc(120, 120, 114, 118, 270 - batAngle / 2, 270 + batAngle / 2, batCol);
 
-    // Hora do RTC no topo
+    // Relógio RTC + indicador de rede (verde=Wi-Fi, dourado=Portal AP, cinza=conectando)
     canvas.setTextDatum(middle_center);
     canvas.setFont(&fonts::Font2);
     canvas.setTextColor(COL_WHITE, COL_BG);
     canvas.drawString(rtcTimeStr, 120, 24);
 
-    // Indicador de páginas (5 bolinhas na base)
-    int startX = 120 - ((SCREEN_COUNT - 1) * 12) / 2;
+    uint16_t netDot = COL_DIM;
+    if (webPortal.getState() == NET_CONNECTED)      netDot = COL_GREEN;
+    else if (webPortal.getState() == NET_PORTAL_AP) netDot = COL_GOLD;
+    canvas.fillCircle(152, 24, 3, netDot);
+
+    // Bolinhas de navegação
+    int startX = 120 - ((SCREEN_COUNT - 1) * 10) / 2;
     for (int i = 0; i < SCREEN_COUNT; i++) {
-        int px = startX + i * 12;
-        if (i == currentScreen) {
-            canvas.fillCircle(px, 214, 3, accent);
-        } else {
-            canvas.fillCircle(px, 214, 2, COL_DIM);
-        }
+        int px = startX + i * 10;
+        canvas.fillCircle(px, 214, (i == currentScreen) ? 3 : 2, (i == currentScreen) ? accent : COL_DIM);
     }
 
-    // Nome do modo ativo
     canvas.setTextColor(accent, COL_BG);
     canvas.drawString(SCREEN_NAMES[currentScreen], 120, 198);
 }
 
 void drawEye(int cx, int cy, uint16_t accent) {
     if (currentMood == MOOD_HAPPY) {
-        // Olhos felizes em arco (^ ^)
         canvas.fillArc(cx, cy + 8, 16, 22, 200, 340, accent);
         return;
     }
@@ -337,11 +386,31 @@ void drawRadarPlaceholder() {
     canvas.drawLine(120, 120, rx, ry, COL_GREEN);
     canvas.fillCircle(120, 120, 3, COL_GREEN);
 
+    LocationData loc = locationService.getCurrent(appConfig);
     canvas.setTextDatum(middle_center);
     canvas.setFont(&fonts::Font2);
     canvas.setTextColor(COL_WHITE, COL_BG);
-    canvas.drawString("ADS-B (FASE 3)", 120, 168);
+    if (loc.valid) {
+        char coordBuf[28];
+        snprintf(coordBuf, sizeof(coordBuf), "%.2f, %.2f", loc.lat, loc.lon);
+        canvas.drawString(coordBuf, 120, 168);
+    } else {
+        canvas.drawString("ADS-B (FASE 3)", 120, 168);
+    }
     drawHUD(COL_GREEN);
+}
+
+void drawWeatherPlaceholder() {
+    LocationData loc = locationService.getCurrent(appConfig);
+    canvas.drawCircle(120, 114, 48, COL_GOLD);
+    canvas.setTextDatum(middle_center);
+    canvas.setFont(&fonts::Font4);
+    canvas.setTextColor(COL_WHITE, COL_BG);
+    canvas.drawString("CLIMA", 120, 98);
+    canvas.setFont(&fonts::Font2);
+    canvas.setTextColor(COL_GOLD, COL_BG);
+    canvas.drawString(loc.valid ? loc.label : "Open-Meteo (F3)", 120, 128);
+    drawHUD(COL_GOLD);
 }
 
 void drawModulePlaceholder(const char* title, const char* subtitle, uint16_t accent) {
@@ -357,53 +426,87 @@ void drawModulePlaceholder(const char* title, const char* subtitle, uint16_t acc
     drawHUD(accent);
 }
 
+void drawConfigScreen() {
+    LocationData loc = locationService.getCurrent(appConfig);
+    uint16_t accent  = (webPortal.getState() == NET_PORTAL_AP) ? COL_GOLD : COL_CYAN;
+
+    canvas.setTextDatum(middle_center);
+    canvas.setFont(&fonts::Font2);
+
+    // Status da rede e IP
+    canvas.setTextColor(accent, COL_BG);
+    if (webPortal.getState() == NET_PORTAL_AP) {
+        canvas.drawString("PORTAL AP ATIVO", 120, 62);
+        canvas.setTextColor(COL_WHITE, COL_BG);
+        canvas.drawString(webPortal.getApName(), 120, 82);
+    } else if (webPortal.isConnected()) {
+        canvas.drawString("WI-FI CONECTADO", 120, 62);
+        canvas.setTextColor(COL_WHITE, COL_BG);
+        canvas.drawString(appConfig.wifiSsid.substring(0, 18), 120, 82);
+    } else {
+        canvas.drawString("CONECTANDO...", 120, 62);
+    }
+
+    canvas.setTextColor(COL_GREEN, COL_BG);
+    canvas.drawString(webPortal.getIpString(), 120, 104);
+
+    // Localização e Chave Gemini
+    canvas.setTextColor(COL_WHITE, COL_BG);
+    String locLine = String(LocationService::sourceName(loc.source)) + ": " + loc.label.substring(0, 13);
+    canvas.drawString(locLine, 120, 128);
+
+    bool hasKey = appConfig.geminiKey.length() > 8;
+    canvas.setTextColor(hasKey ? COL_GREEN : COL_GOLD, COL_BG);
+    canvas.drawString(hasKey ? "Gemini Key: OK" : "Gemini Key: Vazia", 120, 148);
+
+    canvas.setTextColor(COL_DIM, COL_BG);
+    canvas.drawString("Toque centro: Abrir AP", 120, 172);
+
+    drawHUD(accent);
+}
+
 // =========================================================================
 // SETUP & LOOP
 // =========================================================================
 void setup() {
     Serial.begin(115200);
     delay(600);
-    Serial.println("\n=== SOPHIA XIAO ROUND — FASE 1 (LovyanGFX) ===");
+    Serial.println("\n=== SOPHIA XIAO ROUND — FASE 2 ===");
 
-    // 1. Mantém microSD e LoRa em repouso no barramento SPI
     pinMode(PIN_SD_CS, OUTPUT);
     digitalWrite(PIN_SD_CS, HIGH);
     pinMode(PIN_LORA_CS, OUTPUT);
     digitalWrite(PIN_LORA_CS, HIGH);
 
-    // 2. Interrupção do toque + barramento I2C
     pinMode(PIN_TOUCH_INT, INPUT_PULLUP);
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
     Wire.setClock(400000);
 
-    // 3. Inicializa o display via LovyanGFX
     tft.init();
     tft.setRotation(0);
     tft.setBrightness(brightnessLevels[brightnessIdx]);
 
-    // Tela rápida de confirmação
     tft.fillScreen(TFT_NAVY);
     tft.setTextDatum(middle_center);
     tft.setFont(&fonts::Font4);
     tft.setTextColor(TFT_CYAN, TFT_NAVY);
-    tft.drawString("SOPHIA OK!", 120, 110);
+    tft.drawString("SOPHIA F2", 120, 110);
     tft.setFont(&fonts::Font2);
     tft.setTextColor(TFT_WHITE, TFT_NAVY);
-    tft.drawString(psramFound() ? "PSRAM OK" : "SEM PSRAM", 120, 145);
-    delay(900);
+    tft.drawString("Carregando rede...", 120, 145);
 
-    // 4. Aloca o Sprite 240x240 na PSRAM
     canvas.setPsram(true);
     canvas.setColorDepth(16);
     if (canvas.createSprite(240, 240) == nullptr) {
         Serial.println("[ERRO] Falha ao alocar Sprite 240x240!");
         tft.fillScreen(TFT_RED);
-        tft.setTextColor(TFT_WHITE, TFT_RED);
         tft.drawString("ERRO SPRITE", 120, 120);
         while (true) { delay(1000); }
-    } else {
-        Serial.printf("[OK] LovyanGFX + Sprite prontos! PSRAM livre: %u bytes\n", ESP.getFreePsram());
     }
+
+    // Carrega configurações da NVS e inicia Wi-Fi / Portal Web
+    loadAppConfig(appConfig);
+    webPortal.begin(appConfig, locationService);
 
     updateRTC();
     updateBattery();
@@ -411,6 +514,8 @@ void setup() {
 }
 
 void loop() {
+    webPortal.loop();
+    handleNetworkServices();
     handleTouch();
     updateSophiaAnimation();
 
@@ -430,13 +535,16 @@ void loop() {
             drawRadarPlaceholder();
             break;
         case SCREEN_WEATHER:
-            drawModulePlaceholder("CLIMA", "Open-Meteo (Fase 3)", COL_GOLD);
+            drawWeatherPlaceholder();
             break;
         case SCREEN_LORA:
             drawModulePlaceholder("LORA", "SX1262 (Fase 4)", COL_PINK);
             break;
         case SCREEN_AUDIT:
             drawModulePlaceholder("AUDIT", "Wi-Fi/BLE (Fase 5)", TFT_RED);
+            break;
+        case SCREEN_CONFIG:
+            drawConfigScreen();
             break;
         default:
             break;
