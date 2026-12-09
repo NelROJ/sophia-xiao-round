@@ -6,6 +6,9 @@
 #include "display_config.h"
 #include "app_config.h"
 #include "location_service.h"
+#include "weather_service.h"
+#include "radar_service.h"
+#include "gemini_service.h"
 #include "web_portal.h"
 
 // =========================================================================
@@ -16,6 +19,9 @@ LGFX_Sprite canvas(&tft);
 
 AppConfig appConfig;
 LocationService locationService;
+WeatherService weatherService;
+RadarService radarService;
+GeminiService geminiService;
 WebPortal webPortal;
 
 // =========================================================================
@@ -35,7 +41,9 @@ enum SophiaMood : uint8_t {
     MOOD_CALM = 0,
     MOOD_HAPPY,
     MOOD_CURIOUS,
-    MOOD_SLEEPY
+    MOOD_SLEEPY,
+    MOOD_THINKING,
+    MOOD_SPEAKING
 };
 
 const char* SCREEN_NAMES[SCREEN_COUNT] = {
@@ -44,11 +52,13 @@ const char* SCREEN_NAMES[SCREEN_COUNT] = {
 
 // Paleta RGB565
 constexpr uint16_t COL_BG      = 0x0841;
+constexpr uint16_t COL_PANEL   = 0x10A3;
 constexpr uint16_t COL_CYAN    = 0x07FF;
 constexpr uint16_t COL_PINK    = 0xF81F;
 constexpr uint16_t COL_GOLD    = 0xFEA0;
 constexpr uint16_t COL_BLUE    = 0x3A5F;
 constexpr uint16_t COL_GREEN   = 0x07E8;
+constexpr uint16_t COL_PURPLE  = 0xB81F;
 constexpr uint16_t COL_DIM     = 0x31A6;
 constexpr uint16_t COL_WHITE   = 0xFFFF;
 
@@ -58,7 +68,7 @@ SophiaMood currentMood  = MOOD_CALM;
 uint8_t brightnessLevels[3] = {240, 140, 55};
 uint8_t brightnessIdx = 0;
 
-// Animação da Sophia
+// Animação da Sophia e resumo da última resposta
 float eyeOffsetX = 0.0f, eyeOffsetY = 0.0f;
 float targetEyeX = 0.0f, targetEyeY = 0.0f;
 uint32_t nextLookMs     = 0;
@@ -67,6 +77,7 @@ uint32_t blinkStartMs   = 0;
 bool isBlinking         = false;
 uint32_t moodResetMs    = 0;
 uint32_t lastActivityMs = 0;
+String lastReplyAscii   = "";
 
 // Toque capacitivo
 bool touchWasDown     = false;
@@ -74,28 +85,61 @@ uint32_t touchDownMs  = 0;
 int16_t lastTouchX    = 120;
 int16_t lastTouchY    = 120;
 
-// Bateria, RTC e NTP
-float batteryVolts    = 0.0f;
-int batteryPercent    = 100;
-char rtcTimeStr[8]    = "--:--";
-uint32_t lastStatusMs = 0;
-bool ntpWaiting       = false;
+// Bateria, RTC, NTP, Clima e Radar
+float batteryVolts        = 0.0f;
+int batteryPercent        = 100;
+char rtcTimeStr[8]        = "--:--";
+uint32_t lastStatusMs     = 0;
+bool ntpWaiting           = false;
+bool busyFetching         = false;
+String busyLabel          = "";
+uint32_t lastWeatherTryMs = 0;
+uint32_t lastRadarTryMs   = 0;
+int selectedAircraftIdx   = 0;
+
+// =========================================================================
+// UTILITÁRIOS
+// =========================================================================
+String stripAccents(const String &in) {
+    String out;
+    out.reserve(in.length());
+    for (size_t i = 0; i < in.length(); i++) {
+        uint8_t c = (uint8_t)in[i];
+        if (c == 0xC3 && i + 1 < in.length()) {
+            uint8_t n = (uint8_t)in[++i];
+            if (n >= 0x80 && n <= 0x85) out += 'A';
+            else if (n == 0x87) out += 'C';
+            else if (n >= 0x88 && n <= 0x8B) out += 'E';
+            else if (n >= 0x8C && n <= 0x8F) out += 'I';
+            else if (n >= 0x92 && n <= 0x96) out += 'O';
+            else if (n >= 0x99 && n <= 0x9C) out += 'U';
+            else if (n >= 0xA0 && n <= 0xA5) out += 'a';
+            else if (n == 0xA7) out += 'c';
+            else if (n >= 0xA8 && n <= 0xAB) out += 'e';
+            else if (n >= 0xAC && n <= 0xAF) out += 'i';
+            else if (n >= 0xB2 && n <= 0xB6) out += 'o';
+            else if (n >= 0xB9 && n <= 0xBC) out += 'u';
+        } else if (c >= 32 && c <= 126) {
+            out += (char)c;
+        } else if (c == '\n' || c == '\r') {
+            out += ' ';
+        }
+    }
+    return out;
+}
+
+void renderCurrentFrame();
 
 // =========================================================================
 // HARDWARE: RTC (PCF8563), BATERIA E TOQUE
 // =========================================================================
-static uint8_t bcdToDec(uint8_t val) {
-    return ((val >> 4) * 10) + (val & 0x0F);
-}
-
-static uint8_t decToBcd(uint8_t val) {
-    return ((val / 10) << 4) | (val % 10);
-}
+static uint8_t bcdToDec(uint8_t val) { return ((val >> 4) * 10) + (val & 0x0F); }
+static uint8_t decToBcd(uint8_t val) { return ((val / 10) << 4) | (val % 10); }
 
 void writeRTC(const struct tm &t) {
     Wire.beginTransmission(I2C_ADDR_RTC);
     Wire.write(0x02);
-    Wire.write(decToBcd(t.tm_sec) & 0x7F); // Limpa bit VL
+    Wire.write(decToBcd(t.tm_sec) & 0x7F);
     Wire.write(decToBcd(t.tm_min) & 0x7F);
     Wire.write(decToBcd(t.tm_hour) & 0x3F);
     Wire.write(decToBcd(t.tm_mday) & 0x3F);
@@ -124,46 +168,16 @@ void updateRTC() {
     }
 }
 
-void handleNetworkServices() {
-    if (webPortal.consumeNtpTrigger()) {
-        // Inicia sincronização NTP não bloqueante
-        configTime(appConfig.tzOffsetHours * 3600L, 0, "a.st1.ntp.br", "pool.ntp.org");
-        ntpWaiting = true;
-        Serial.println("[NTP] Aguardando sincronizacao de horario...");
-
-        // Busca geolocalização por IP caso ainda não tenha sido feita
-        if (!locationService.hasIpAttempted()) {
-            locationService.fetchByIP();
-        }
-    }
-
-    if (ntpWaiting) {
-        time_t now = time(nullptr);
-        if (now > 1700000000L) {
-            struct tm tmNow;
-            localtime_r(&now, &tmNow);
-            writeRTC(tmNow);
-            updateRTC();
-            ntpWaiting = false;
-            Serial.printf("[RTC] Horario atualizado via NTP: %02d:%02d\n", tmNow.tm_hour, tmNow.tm_min);
-        }
-    }
-}
-
 void updateBattery() {
     uint32_t sumMv = 0;
-    for (int i = 0; i < 8; i++) {
-        sumMv += analogReadMilliVolts(PIN_BAT_ADC);
-    }
+    for (int i = 0; i < 8; i++) sumMv += analogReadMilliVolts(PIN_BAT_ADC);
     batteryVolts = (sumMv / 8.0f) * 2.0f / 1000.0f;
     float pct = (batteryVolts - 3.30f) / (4.20f - 3.30f) * 100.0f;
     batteryPercent = constrain((int)pct, 0, 100);
 }
 
 bool readTouch(int16_t &x, int16_t &y) {
-    if (digitalRead(PIN_TOUCH_INT) != LOW) {
-        return false;
-    }
+    if (digitalRead(PIN_TOUCH_INT) != LOW) return false;
     uint8_t buf[5] = {0};
     if (Wire.requestFrom(I2C_ADDR_TOUCH, (uint8_t)5) == 5) {
         for (int i = 0; i < 5; i++) buf[i] = Wire.read();
@@ -174,6 +188,139 @@ bool readTouch(int16_t &x, int16_t &y) {
         }
     }
     return false;
+}
+
+// =========================================================================
+// SERVIÇOS DE REDE (NTP, CLIMA, RADAR ADS-B E GEMINI)
+// =========================================================================
+void triggerWeatherFetch() {
+    LocationData loc = locationService.getCurrent(appConfig);
+    if (!webPortal.isConnected() || !loc.valid) return;
+
+    busyFetching = true;
+    busyLabel = "Atualizando clima...";
+    renderCurrentFrame();
+
+    weatherService.fetch(loc.lat, loc.lon);
+    lastWeatherTryMs = millis();
+
+    busyFetching = false;
+}
+
+void triggerRadarFetch() {
+    LocationData loc = locationService.getCurrent(appConfig);
+    if (!webPortal.isConnected() || !loc.valid) return;
+
+    busyFetching = true;
+    busyLabel = "Varrendo ADS-B...";
+    renderCurrentFrame();
+
+    radarService.fetch(loc.lat, loc.lon, appConfig.radarRadiusKm);
+    lastRadarTryMs = millis();
+    if (selectedAircraftIdx >= radarService.getCount()) {
+        selectedAircraftIdx = 0;
+    }
+
+    busyFetching = false;
+}
+
+String buildLiveContext() {
+    LocationData loc = locationService.getCurrent(appConfig);
+    const WeatherData &w = weatherService.getData();
+
+    String ctx = "Hora local: " + String(rtcTimeStr) + ". ";
+    if (loc.valid) {
+        ctx += "Localidade: " + loc.label + " (lat " + String(loc.lat, 3) + ", lon " + String(loc.lon, 3) + "). ";
+    }
+    if (w.valid) {
+        ctx += "Clima atual: " + String(w.tempC, 1) + " C, sensacao " + String(w.feelsC, 1) +
+               " C, " + String(WeatherService::codeToText(w.code)) +
+               ", umidade " + String(w.humidity) + "%, vento " + String(w.windKmh, 0) + " km/h. ";
+    } else {
+        ctx += "Clima atual: ainda nao carregado. ";
+    }
+    if (radarService.isValid()) {
+        int n = radarService.getCount();
+        ctx += "Radar ADS-B (" + String(radarService.getRadiusKm()) + " km): " + String(n) + " voos";
+        int showMax = min(n, 3);
+        if (showMax > 0) {
+            ctx += " (mais proximos: ";
+            for (int i = 0; i < showMax; i++) {
+                const AircraftInfo &ac = radarService.getAircraft(i);
+                if (i > 0) ctx += "; ";
+                ctx += String(ac.callsign) + " a " + String((int)ac.distKm) + " km, " + String(ac.altFt) + " ft";
+            }
+            ctx += ")";
+        }
+        ctx += ".";
+    }
+    return ctx;
+}
+
+String onWebChatMessage(const String &prompt) {
+    lastActivityMs = millis();
+    currentScreen = SCREEN_SOPHIA;
+    currentMood = MOOD_THINKING;
+    targetEyeX = 0;
+    targetEyeY = -4;
+    renderCurrentFrame();
+
+    // Garante clima atualizado caso ainda nao tenha sido carregado
+    if (!weatherService.getData().valid && webPortal.isConnected()) {
+        LocationData loc = locationService.getCurrent(appConfig);
+        if (loc.valid) {
+            weatherService.fetch(loc.lat, loc.lon);
+            lastWeatherTryMs = millis();
+        }
+    }
+
+    bool ok = false;
+    String reply = geminiService.ask(appConfig.geminiKey, appConfig.geminiModel, prompt, buildLiveContext(), ok);
+
+    lastReplyAscii = stripAccents(reply);
+    currentMood = ok ? MOOD_SPEAKING : MOOD_CURIOUS;
+    moodResetMs = millis() + 10000;
+    lastActivityMs = millis();
+    renderCurrentFrame();
+
+    return reply;
+}
+
+void handleNetworkServices() {
+    uint32_t now = millis();
+
+    if (webPortal.consumeNtpTrigger()) {
+        configTime(appConfig.tzOffsetHours * 3600L, 0, "a.st1.ntp.br", "pool.ntp.org");
+        ntpWaiting = true;
+        if (!locationService.hasIpAttempted() && !appConfig.useManualLoc) {
+            locationService.fetchByIP();
+        }
+    }
+
+    if (ntpWaiting) {
+        time_t tNow = time(nullptr);
+        if (tNow > 1700000000L) {
+            struct tm tmNow;
+            localtime_r(&tNow, &tmNow);
+            writeRTC(tmNow);
+            updateRTC();
+            ntpWaiting = false;
+        }
+    }
+
+    if (!webPortal.isConnected()) return;
+
+    bool needWeather = (!weatherService.getData().valid && (lastWeatherTryMs == 0 || now - lastWeatherTryMs > 60000))
+                    || (weatherService.getData().valid && now - lastWeatherTryMs > 900000);
+    if (needWeather && (currentScreen == SCREEN_WEATHER || lastWeatherTryMs == 0)) {
+        triggerWeatherFetch();
+    }
+
+    if (currentScreen == SCREEN_RADAR) {
+        if (lastRadarTryMs == 0 || now - lastRadarTryMs > 25000) {
+            triggerRadarFetch();
+        }
+    }
 }
 
 void handleTouch() {
@@ -212,9 +359,12 @@ void handleTouch() {
             return;
         }
 
-        // Centro: ação da tela atual
+        // Centro: ação contextual da tela atual
         if (currentScreen == SCREEN_SOPHIA) {
-            if (currentMood == MOOD_SLEEPY) {
+            if (currentMood == MOOD_SPEAKING) {
+                currentMood = MOOD_CALM;
+                moodResetMs = 0;
+            } else if (currentMood == MOOD_SLEEPY) {
                 currentMood = MOOD_CURIOUS;
                 moodResetMs = now + 3000;
             } else {
@@ -223,8 +373,19 @@ void handleTouch() {
             }
             targetEyeX = 0;
             targetEyeY = 0;
+        } else if (currentScreen == SCREEN_RADAR) {
+            int total = radarService.getCount();
+            if (total == 0 || dur >= 700) {
+                triggerRadarFetch();
+            } else {
+                selectedAircraftIdx = (selectedAircraftIdx + 1) % total;
+                Serial.printf("[RADAR] Voo %d/%d: %s\n",
+                              selectedAircraftIdx + 1, total,
+                              radarService.getAircraft(selectedAircraftIdx).callsign);
+            }
+        } else if (currentScreen == SCREEN_WEATHER) {
+            triggerWeatherFetch();
         } else if (currentScreen == SCREEN_CONFIG) {
-            // Força abertura do portal Sophia-Setup sob demanda
             if (webPortal.getState() != NET_PORTAL_AP) {
                 webPortal.startAP();
             }
@@ -233,14 +394,16 @@ void handleTouch() {
 }
 
 // =========================================================================
-// MOTOR DE EXPRESSÕES DA SOPHIA
+// MOTOR GRÁFICO — HUD, SOPHIA, RADAR ADS-B E CLIMA
 // =========================================================================
 uint16_t getMoodColor() {
     switch (currentMood) {
-        case MOOD_HAPPY:   return COL_PINK;
-        case MOOD_CURIOUS: return COL_GOLD;
-        case MOOD_SLEEPY:  return COL_BLUE;
-        default:           return COL_CYAN;
+        case MOOD_HAPPY:    return COL_PINK;
+        case MOOD_CURIOUS:  return COL_GOLD;
+        case MOOD_SLEEPY:   return COL_BLUE;
+        case MOOD_THINKING: return COL_PURPLE;
+        case MOOD_SPEAKING: return COL_CYAN;
+        default:            return COL_CYAN;
     }
 }
 
@@ -269,7 +432,7 @@ void updateSophiaAnimation() {
     eyeOffsetX += (targetEyeX - eyeOffsetX) * 0.14f;
     eyeOffsetY += (targetEyeY - eyeOffsetY) * 0.14f;
 
-    if (!isBlinking && now > nextBlinkMs && currentMood != MOOD_HAPPY) {
+    if (!isBlinking && now > nextBlinkMs && currentMood != MOOD_HAPPY && currentMood != MOOD_THINKING) {
         isBlinking = true;
         blinkStartMs = now;
     }
@@ -283,12 +446,10 @@ void drawHUD(uint16_t accent) {
     canvas.drawCircle(120, 120, 117, COL_DIM);
     canvas.drawCircle(120, 120, 118, COL_DIM);
 
-    // Arco de bateria no topo
     int batAngle = map(batteryPercent, 0, 100, 4, 56);
     uint16_t batCol = (batteryPercent > 25) ? accent : TFT_RED;
     canvas.fillArc(120, 120, 114, 118, 270 - batAngle / 2, 270 + batAngle / 2, batCol);
 
-    // Relógio RTC + indicador de rede (verde=Wi-Fi, dourado=Portal AP, cinza=conectando)
     canvas.setTextDatum(middle_center);
     canvas.setFont(&fonts::Font2);
     canvas.setTextColor(COL_WHITE, COL_BG);
@@ -299,7 +460,6 @@ void drawHUD(uint16_t accent) {
     else if (webPortal.getState() == NET_PORTAL_AP) netDot = COL_GOLD;
     canvas.fillCircle(152, 24, 3, netDot);
 
-    // Bolinhas de navegação
     int startX = 120 - ((SCREEN_COUNT - 1) * 10) / 2;
     for (int i = 0; i < SCREEN_COUNT; i++) {
         int px = startX + i * 10;
@@ -315,14 +475,13 @@ void drawEye(int cx, int cy, uint16_t accent) {
         canvas.fillArc(cx, cy + 8, 16, 22, 200, 340, accent);
         return;
     }
-
     if (isBlinking) {
         canvas.fillRoundRect(cx - 22, cy - 2, 44, 5, 2, accent);
         return;
     }
 
-    int eyeH = (currentMood == MOOD_SLEEPY) ? 20 : 48;
-    int eyeW = 38;
+    int eyeH = (currentMood == MOOD_SLEEPY) ? 20 : 46;
+    int eyeW = 36;
     int yTop = cy - eyeH / 2;
 
     canvas.fillRoundRect(cx - eyeW / 2, yTop, eyeW, eyeH, 14, accent);
@@ -330,31 +489,65 @@ void drawEye(int cx, int cy, uint16_t accent) {
     if (currentMood != MOOD_SLEEPY) {
         int px = cx + (int)(eyeOffsetX * 0.45f);
         int py = cy + (int)(eyeOffsetY * 0.45f);
-        canvas.fillCircle(px, py, 11, COL_BG);
+        canvas.fillCircle(px, py, 10, COL_BG);
         canvas.fillCircle(px - 4, py - 5, 4, COL_WHITE);
         canvas.fillCircle(px + 4, py + 4, 2, COL_WHITE);
     } else {
-        canvas.fillRect(cx - 22, yTop - 6, 44, 10, COL_BG);
+        canvas.fillRect(cx - 20, yTop - 6, 40, 10, COL_BG);
+    }
+}
+
+void drawWrappedSnippet(const String &text, int yStart, uint16_t color) {
+    canvas.setTextDatum(middle_center);
+    canvas.setFont(&fonts::Font2);
+    canvas.setTextColor(color, COL_BG);
+
+    const int maxChars = 22;
+    int idx = 0;
+    for (int line = 0; line < 3 && idx < (int)text.length(); line++) {
+        int end = min((int)text.length(), idx + maxChars);
+        if (end < (int)text.length()) {
+            int sp = text.lastIndexOf(' ', end);
+            if (sp > idx) end = sp;
+        }
+        String part = text.substring(idx, end);
+        part.trim();
+        canvas.drawString(part, 120, yStart + line * 17);
+        idx = end;
+        while (idx < (int)text.length() && text[idx] == ' ') idx++;
     }
 }
 
 void drawSophiaScreen() {
     uint16_t accent = getMoodColor();
-    float breath = sin(millis() * 0.003f) * 3.0f;
+    float breath = sin(millis() * 0.003f) * 2.5f;
 
-    int faceX = 120 + (int)(eyeOffsetX * 0.6f);
-    int faceY = 112 + (int)(eyeOffsetY * 0.6f + breath);
+    int faceX = 120 + (int)(eyeOffsetX * 0.5f);
+    int faceY = (currentMood == MOOD_SPEAKING) ? 84 : (112 + (int)(eyeOffsetY * 0.5f + breath));
 
     if (currentMood == MOOD_HAPPY) {
         canvas.fillCircle(faceX - 54, faceY + 22, 9, 0x780F);
         canvas.fillCircle(faceX + 54, faceY + 22, 9, 0x780F);
     }
 
-    drawEye(faceX - 38, faceY - 6, accent);
-    drawEye(faceX + 38, faceY - 6, accent);
+    drawEye(faceX - 36, faceY - 6, accent);
+    drawEye(faceX + 36, faceY - 6, accent);
 
-    int mouthY = faceY + 34;
-    if (currentMood == MOOD_HAPPY) {
+    int mouthY = faceY + 32;
+    if (currentMood == MOOD_THINKING) {
+        int dot = (millis() / 250) % 3;
+        for (int i = 0; i < 3; i++) {
+            canvas.fillCircle(faceX - 16 + i * 16, mouthY, (i == dot) ? 5 : 3, accent);
+        }
+        canvas.setTextDatum(middle_center);
+        canvas.setFont(&fonts::Font2);
+        canvas.setTextColor(COL_WHITE, COL_BG);
+        canvas.drawString("Pensando...", 120, 174);
+    } else if (currentMood == MOOD_SPEAKING) {
+        int mouthH = 4 + ((millis() / 110) % 3) * 4;
+        canvas.fillRoundRect(faceX - 10, mouthY - mouthH / 2, 20, mouthH, 4, accent);
+        drawWrappedSnippet(lastReplyAscii, 134, COL_WHITE);
+    } else if (currentMood == MOOD_HAPPY) {
         canvas.fillArc(faceX, mouthY - 8, 13, 18, 25, 155, accent);
     } else if (currentMood == MOOD_CURIOUS) {
         canvas.drawCircle(faceX, mouthY, 7, accent);
@@ -373,43 +566,176 @@ void drawSophiaScreen() {
     drawHUD(accent);
 }
 
-void drawRadarPlaceholder() {
-    for (int r = 28; r <= 84; r += 28) {
-        canvas.drawCircle(120, 120, r, 0x0320);
+void drawRadarScreen() {
+    const int cx = 120;
+    const int cy = 114;
+
+    // Anéis concêntricos proporcionais ao raio configurado (ex.: 83, 167 e 250 km)
+    for (int r = 25; r <= 75; r += 25) {
+        canvas.drawCircle(cx, cy, r, 0x0320);
     }
-    canvas.drawLine(36, 120, 204, 120, 0x0320);
-    canvas.drawLine(120, 36, 120, 204, 0x0320);
+    canvas.drawLine(cx - 75, cy, cx + 75, cy, 0x0320);
+    canvas.drawLine(cx, cy - 75, cx, cy + 75, 0x0320);
 
-    float angle = (millis() % 3000) * (2.0f * PI / 3000.0f);
-    int rx = 120 + (int)(cos(angle) * 82);
-    int ry = 120 + (int)(sin(angle) * 82);
-    canvas.drawLine(120, 120, rx, ry, COL_GREEN);
-    canvas.fillCircle(120, 120, 3, COL_GREEN);
-
-    LocationData loc = locationService.getCurrent(appConfig);
+    // Pontos cardeais
     canvas.setTextDatum(middle_center);
-    canvas.setFont(&fonts::Font2);
-    canvas.setTextColor(COL_WHITE, COL_BG);
-    if (loc.valid) {
-        char coordBuf[28];
-        snprintf(coordBuf, sizeof(coordBuf), "%.2f, %.2f", loc.lat, loc.lon);
-        canvas.drawString(coordBuf, 120, 168);
-    } else {
-        canvas.drawString("ADS-B (FASE 3)", 120, 168);
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextColor(0x0540, COL_BG);
+    canvas.drawString("N", cx, cy - 68);
+    canvas.drawString("O", cx - 68, cy);
+    canvas.drawString("L", cx + 68, cy);
+
+    // Feixe giratório do radar
+    float angle = (millis() % 3200) * (2.0f * PI / 3200.0f);
+    int rx = cx + (int)(sinf(angle) * 73);
+    int ry = cy - (int)(cosf(angle) * 73);
+    canvas.drawLine(cx, cy, rx, ry, 0x05E0);
+    canvas.fillCircle(cx, cy, 3, COL_GREEN);
+
+    int n = radarService.getCount();
+    if (n > 0 && selectedAircraftIdx >= n) {
+        selectedAircraftIdx = 0;
     }
+    float maxKm = (float)max(25, radarService.getRadiusKm());
+
+    // 1. Demais voos em ciano
+    for (int i = 0; i < n; i++) {
+        if (i == selectedAircraftIdx) continue;
+        const AircraftInfo &ac = radarService.getAircraft(i);
+        float rPx = (ac.distKm / maxKm) * 72.0f;
+        float rad = radians(ac.bearingDeg);
+        int px = cx + (int)(sinf(rad) * rPx);
+        int py = cy - (int)(cosf(rad) * rPx);
+
+        canvas.fillCircle(px, py, 3, COL_CYAN);
+        float trk = radians(ac.trackDeg);
+        canvas.drawLine(px, py, px + (int)(sinf(trk) * 8), py - (int)(cosf(trk) * 8), COL_CYAN);
+    }
+
+    // 2. Voo selecionado em dourado com mira (desenhado por cima)
+    if (n > 0) {
+        const AircraftInfo &sel = radarService.getAircraft(selectedAircraftIdx);
+        float rPx = (sel.distKm / maxKm) * 72.0f;
+        float rad = radians(sel.bearingDeg);
+        int px = cx + (int)(sinf(rad) * rPx);
+        int py = cy - (int)(cosf(rad) * rPx);
+
+        canvas.fillCircle(px, py, 4, COL_GOLD);
+        canvas.drawCircle(px, py, 7, COL_GOLD);
+        float trk = radians(sel.trackDeg);
+        canvas.drawLine(px, py, px + (int)(sinf(trk) * 10), py - (int)(cosf(trk) * 10), COL_GOLD);
+    }
+
+    // 3. Cabeçalho e painel legível de telemetria
+    canvas.setFont(&fonts::Font2);
+    if (busyFetching) {
+        canvas.fillRoundRect(46, 156, 148, 24, 6, COL_PANEL);
+        canvas.setTextColor(COL_GOLD, COL_PANEL);
+        canvas.drawString(busyLabel, 120, 168);
+    } else if (!radarService.isValid()) {
+        canvas.fillRoundRect(42, 156, 156, 24, 6, COL_PANEL);
+        canvas.setTextColor(COL_WHITE, COL_PANEL);
+        canvas.drawString(radarService.getStatus(), 120, 168);
+    } else {
+        char topBuf[28];
+        if (n > 0) {
+            snprintf(topBuf, sizeof(topBuf), "Voo %d/%d | %dkm",
+                     selectedAircraftIdx + 1, n, radarService.getRadiusKm());
+        } else {
+            snprintf(topBuf, sizeof(topBuf), "0 voos | %dkm", radarService.getRadiusKm());
+        }
+        canvas.setTextColor(COL_GREEN, COL_BG);
+        canvas.drawString(topBuf, 120, 52);
+
+        if (n > 0) {
+            const AircraftInfo &sel = radarService.getAircraft(selectedAircraftIdx);
+            canvas.fillRoundRect(44, 148, 152, 36, 7, COL_PANEL);
+            canvas.drawRoundRect(44, 148, 152, 36, 7, 0x04A0);
+
+            char line1[28];
+            snprintf(line1, sizeof(line1), "%s  %dkm", sel.callsign, (int)sel.distKm);
+            canvas.setTextColor(COL_GOLD, COL_PANEL);
+            canvas.drawString(line1, 120, 158);
+
+            char line2[30];
+            snprintf(line2, sizeof(line2), "%dft | %dkt", sel.altFt, sel.speedKt);
+            canvas.setTextColor(COL_WHITE, COL_PANEL);
+            canvas.drawString(line2, 120, 174);
+        } else {
+            canvas.fillRoundRect(48, 156, 144, 24, 6, COL_PANEL);
+            canvas.setTextColor(COL_WHITE, COL_PANEL);
+            canvas.drawString("Sem voos no raio", 120, 168);
+        }
+    }
+
     drawHUD(COL_GREEN);
 }
 
-void drawWeatherPlaceholder() {
+void drawWeatherIcon(int cx, int cy, int code) {
+    if (code == 0) {
+        canvas.fillCircle(cx, cy, 13, COL_GOLD);
+        for (int a = 0; a < 360; a += 45) {
+            float r = radians((float)a);
+            canvas.drawLine(cx + (int)(cosf(r) * 16), cy + (int)(sinf(r) * 16),
+                            cx + (int)(cosf(r) * 21), cy + (int)(sinf(r) * 21), COL_GOLD);
+        }
+    } else if (code <= 3) {
+        if (code <= 2) canvas.fillCircle(cx - 10, cy - 6, 9, COL_GOLD);
+        canvas.fillCircle(cx - 4, cy + 2, 10, COL_WHITE);
+        canvas.fillCircle(cx + 8, cy + 3, 9, COL_WHITE);
+        canvas.fillRoundRect(cx - 14, cy + 2, 32, 10, 4, COL_WHITE);
+    } else {
+        canvas.fillCircle(cx - 6, cy - 4, 10, 0xAD55);
+        canvas.fillCircle(cx + 6, cy - 3, 9, 0xAD55);
+        canvas.fillRoundRect(cx - 16, cy - 4, 32, 10, 4, 0xAD55);
+        uint16_t dropCol = (code >= 95) ? COL_GOLD : COL_CYAN;
+        canvas.drawLine(cx - 8, cy + 10, cx - 11, cy + 17, dropCol);
+        canvas.drawLine(cx,     cy + 10, cx - 3,  cy + 17, dropCol);
+        canvas.drawLine(cx + 8, cy + 10, cx + 5,  cy + 17, dropCol);
+    }
+}
+
+void drawWeatherScreen() {
     LocationData loc = locationService.getCurrent(appConfig);
-    canvas.drawCircle(120, 114, 48, COL_GOLD);
+    const WeatherData &w = weatherService.getData();
+
     canvas.setTextDatum(middle_center);
-    canvas.setFont(&fonts::Font4);
-    canvas.setTextColor(COL_WHITE, COL_BG);
-    canvas.drawString("CLIMA", 120, 98);
     canvas.setFont(&fonts::Font2);
     canvas.setTextColor(COL_GOLD, COL_BG);
-    canvas.drawString(loc.valid ? loc.label : "Open-Meteo (F3)", 120, 128);
+    canvas.drawString(stripAccents(loc.label).substring(0, 18), 120, 52);
+
+    if (busyFetching) {
+        canvas.setTextColor(COL_WHITE, COL_BG);
+        canvas.drawString(busyLabel, 120, 120);
+    } else if (!w.valid) {
+        canvas.setTextColor(COL_WHITE, COL_BG);
+        canvas.drawString(w.statusMsg, 120, 112);
+        canvas.setTextColor(COL_DIM, COL_BG);
+        canvas.drawString("Toque centro: Atualizar", 120, 140);
+    } else {
+        drawWeatherIcon(74, 96, w.code);
+
+        char tempStr[12];
+        snprintf(tempStr, sizeof(tempStr), "%.1fC", w.tempC);
+        canvas.setFont(&fonts::Font4);
+        canvas.setTextColor(COL_WHITE, COL_BG);
+        canvas.drawString(tempStr, 146, 98);
+
+        canvas.setFont(&fonts::Font2);
+        canvas.setTextColor(COL_CYAN, COL_BG);
+        canvas.drawString(WeatherService::codeToText(w.code), 120, 134);
+
+        char detStr[32];
+        snprintf(detStr, sizeof(detStr), "Sens %.0fC | Umid %d%%", w.feelsC, w.humidity);
+        canvas.setTextColor(COL_WHITE, COL_BG);
+        canvas.drawString(detStr, 120, 156);
+
+        char windStr[24];
+        snprintf(windStr, sizeof(windStr), "Vento %.0f km/h", w.windKmh);
+        canvas.setTextColor(COL_DIM, COL_BG);
+        canvas.drawString(windStr, 120, 174);
+    }
+
     drawHUD(COL_GOLD);
 }
 
@@ -433,36 +759,67 @@ void drawConfigScreen() {
     canvas.setTextDatum(middle_center);
     canvas.setFont(&fonts::Font2);
 
-    // Status da rede e IP
     canvas.setTextColor(accent, COL_BG);
     if (webPortal.getState() == NET_PORTAL_AP) {
-        canvas.drawString("PORTAL AP ATIVO", 120, 62);
+        canvas.drawString("PORTAL AP ATIVO", 120, 58);
         canvas.setTextColor(COL_WHITE, COL_BG);
-        canvas.drawString(webPortal.getApName(), 120, 82);
+        canvas.drawString(webPortal.getApName(), 120, 76);
     } else if (webPortal.isConnected()) {
-        canvas.drawString("WI-FI CONECTADO", 120, 62);
+        canvas.drawString("WI-FI CONECTADO", 120, 58);
         canvas.setTextColor(COL_WHITE, COL_BG);
-        canvas.drawString(appConfig.wifiSsid.substring(0, 18), 120, 82);
+        canvas.drawString(stripAccents(appConfig.wifiSsid).substring(0, 18), 120, 76);
     } else {
-        canvas.drawString("CONECTANDO...", 120, 62);
+        canvas.drawString("CONECTANDO...", 120, 58);
     }
 
     canvas.setTextColor(COL_GREEN, COL_BG);
-    canvas.drawString(webPortal.getIpString(), 120, 104);
+    canvas.drawString(webPortal.getIpString(), 120, 98);
 
-    // Localização e Chave Gemini
     canvas.setTextColor(COL_WHITE, COL_BG);
-    String locLine = String(LocationService::sourceName(loc.source)) + ": " + loc.label.substring(0, 13);
-    canvas.drawString(locLine, 120, 128);
+    String locLine = String(LocationService::sourceName(loc.source)) + ": " + stripAccents(loc.label).substring(0, 13);
+    canvas.drawString(locLine, 120, 120);
+
+    char radLine[24];
+    snprintf(radLine, sizeof(radLine), "Radar: %d km", appConfig.radarRadiusKm);
+    canvas.drawString(radLine, 120, 138);
 
     bool hasKey = appConfig.geminiKey.length() > 8;
     canvas.setTextColor(hasKey ? COL_GREEN : COL_GOLD, COL_BG);
-    canvas.drawString(hasKey ? "Gemini Key: OK" : "Gemini Key: Vazia", 120, 148);
+    canvas.drawString(hasKey ? "Gemini Key: OK" : "Gemini Key: Vazia", 120, 156);
 
     canvas.setTextColor(COL_DIM, COL_BG);
-    canvas.drawString("Toque centro: Abrir AP", 120, 172);
+    canvas.drawString("Toque centro: Abrir AP", 120, 176);
 
     drawHUD(accent);
+}
+
+void renderCurrentFrame() {
+    canvas.fillSprite(COL_BG);
+
+    switch (currentScreen) {
+        case SCREEN_SOPHIA:
+            drawSophiaScreen();
+            break;
+        case SCREEN_RADAR:
+            drawRadarScreen();
+            break;
+        case SCREEN_WEATHER:
+            drawWeatherScreen();
+            break;
+        case SCREEN_LORA:
+            drawModulePlaceholder("LORA", "SX1262 (Fase 4)", COL_PINK);
+            break;
+        case SCREEN_AUDIT:
+            drawModulePlaceholder("AUDIT", "Wi-Fi/BLE (Fase 5)", TFT_RED);
+            break;
+        case SCREEN_CONFIG:
+            drawConfigScreen();
+            break;
+        default:
+            break;
+    }
+
+    canvas.pushSprite(0, 0);
 }
 
 // =========================================================================
@@ -471,7 +828,7 @@ void drawConfigScreen() {
 void setup() {
     Serial.begin(115200);
     delay(600);
-    Serial.println("\n=== SOPHIA XIAO ROUND — FASE 2 ===");
+    Serial.println("\n=== SOPHIA XIAO ROUND — FASE 3 COMPLETA ===");
 
     pinMode(PIN_SD_CS, OUTPUT);
     digitalWrite(PIN_SD_CS, HIGH);
@@ -490,10 +847,10 @@ void setup() {
     tft.setTextDatum(middle_center);
     tft.setFont(&fonts::Font4);
     tft.setTextColor(TFT_CYAN, TFT_NAVY);
-    tft.drawString("SOPHIA F2", 120, 110);
+    tft.drawString("SOPHIA F3", 120, 110);
     tft.setFont(&fonts::Font2);
     tft.setTextColor(TFT_WHITE, TFT_NAVY);
-    tft.drawString("Carregando rede...", 120, 145);
+    tft.drawString("Iturama | 250km", 120, 145);
 
     canvas.setPsram(true);
     canvas.setColorDepth(16);
@@ -504,9 +861,8 @@ void setup() {
         while (true) { delay(1000); }
     }
 
-    // Carrega configurações da NVS e inicia Wi-Fi / Portal Web
     loadAppConfig(appConfig);
-    webPortal.begin(appConfig, locationService);
+    webPortal.begin(appConfig, locationService, weatherService, radarService, onWebChatMessage, triggerRadarFetch);
 
     updateRTC();
     updateBattery();
@@ -525,31 +881,6 @@ void loop() {
         updateBattery();
     }
 
-    canvas.fillSprite(COL_BG);
-
-    switch (currentScreen) {
-        case SCREEN_SOPHIA:
-            drawSophiaScreen();
-            break;
-        case SCREEN_RADAR:
-            drawRadarPlaceholder();
-            break;
-        case SCREEN_WEATHER:
-            drawWeatherPlaceholder();
-            break;
-        case SCREEN_LORA:
-            drawModulePlaceholder("LORA", "SX1262 (Fase 4)", COL_PINK);
-            break;
-        case SCREEN_AUDIT:
-            drawModulePlaceholder("AUDIT", "Wi-Fi/BLE (Fase 5)", TFT_RED);
-            break;
-        case SCREEN_CONFIG:
-            drawConfigScreen();
-            break;
-        default:
-            break;
-    }
-
-    canvas.pushSprite(0, 0);
+    renderCurrentFrame();
     delay(16);
 }
