@@ -11,6 +11,7 @@
 #include "weather_service.h"
 #include "radar_service.h"
 #include "lora_service.h"
+#include "audit_service.h"
 
 enum NetState : uint8_t {
     NET_IDLE = 0,
@@ -28,11 +29,14 @@ private:
     WeatherService* weather  = nullptr;
     RadarService* radar      = nullptr;
     LoraService* lora        = nullptr;
+    AuditService* audit      = nullptr;
 
     std::function<String(const String&)> chatHandler;
     std::function<void()> radarRefreshHandler;
     std::function<bool(const String&, String&)> loraSendHandler;
     std::function<bool(String&)> loraAnnounceHandler;
+    std::function<bool()> wifiScanHandler;
+    std::function<bool()> bleScanHandler;
 
     NetState state          = NET_IDLE;
     uint32_t connectStartMs = 0;
@@ -66,6 +70,9 @@ private:
         server.on("/api/radar/refresh", HTTP_POST, [this]() { handleRadarRefreshApi(); });
         server.on("/api/lora", HTTP_GET, [this]() { handleLoraApi(); });
         server.on("/api/lora/send", HTTP_POST, [this]() { handleLoraSendApi(); });
+        server.on("/api/audit", HTTP_GET, [this]() { handleAuditApi(); });
+        server.on("/api/audit/wifi", HTTP_POST, [this]() { handleAuditWifiApi(); });
+        server.on("/api/audit/ble", HTTP_POST, [this]() { handleAuditBleApi(); });
         server.onNotFound([this]() {
             if (state == NET_PORTAL_AP) {
                 server.sendHeader("Location", "http://192.168.4.1/", true);
@@ -204,6 +211,75 @@ private:
         server.send(200, "application/json; charset=utf-8", jsonOut);
     }
 
+    void fillAuditJson(JsonDocument &doc) {
+        if (audit == nullptr) {
+            doc["wifiValid"] = false;
+            doc["bleValid"]  = false;
+            return;
+        }
+        doc["wifiValid"]   = audit->hasWifiScan();
+        doc["wifiStatus"]  = audit->getWifiStatus();
+        doc["wifiCount"]   = audit->getWifiCount();
+        doc["openCount"]   = audit->getOpenWifiCount();
+        doc["weakCount"]   = audit->getWeakWifiCount();
+
+        JsonArray wArr = doc["wifi"].to<JsonArray>();
+        for (int i = 0; i < audit->getWifiCount(); i++) {
+            const WifiAuditEntry &w = audit->getWifi(i);
+            JsonObject o = wArr.add<JsonObject>();
+            o["ssid"]  = w.ssid;
+            o["bssid"] = w.bssid;
+            o["rssi"]  = w.rssi;
+            o["ch"]    = w.channel;
+            o["auth"]  = w.auth;
+            o["weak"]  = w.isWeak;
+        }
+
+        doc["bleValid"]     = audit->hasBleScan();
+        doc["bleStatus"]    = audit->getBleStatus();
+        doc["bleCount"]     = audit->getBleCount();
+        doc["trackerCount"] = audit->getBleTrackerCount();
+
+        JsonArray bArr = doc["ble"].to<JsonArray>();
+        for (int i = 0; i < audit->getBleCount(); i++) {
+            const BleAuditEntry &b = audit->getBle(i);
+            JsonObject o = bArr.add<JsonObject>();
+            o["name"]    = b.name;
+            o["mac"]     = b.mac;
+            o["vendor"]  = b.vendor;
+            o["rssi"]    = b.rssi;
+            o["tracker"] = b.isTracker;
+        }
+    }
+
+    void handleAuditApi() {
+        JsonDocument doc;
+        fillAuditJson(doc);
+        String jsonOut;
+        serializeJson(doc, jsonOut);
+        server.send(200, "application/json; charset=utf-8", jsonOut);
+    }
+
+    void handleAuditWifiApi() {
+        bool ok = wifiScanHandler ? wifiScanHandler() : false;
+        JsonDocument doc;
+        doc["ok"] = ok;
+        fillAuditJson(doc);
+        String jsonOut;
+        serializeJson(doc, jsonOut);
+        server.send(200, "application/json; charset=utf-8", jsonOut);
+    }
+
+    void handleAuditBleApi() {
+        bool ok = bleScanHandler ? bleScanHandler() : false;
+        JsonDocument doc;
+        doc["ok"] = ok;
+        fillAuditJson(doc);
+        String jsonOut;
+        serializeJson(doc, jsonOut);
+        server.send(200, "application/json; charset=utf-8", jsonOut);
+    }
+
     void handleRoot() {
         LocationData curLoc = loc->getCurrent(*cfg);
 
@@ -219,7 +295,7 @@ private:
             : "Senha da rede Wi-Fi";
 
         String html;
-        html.reserve(14500);
+        html.reserve(18500);
 
         html += F(
             "<!DOCTYPE html><html lang='pt-br'><head>"
@@ -230,6 +306,7 @@ private:
             ".card{max-width:520px;margin:0 auto 14px;background:#141d2e;border:1px solid #22324d;border-radius:14px;padding:16px;}"
             "h1{margin:0 0 6px;font-size:1.3rem;color:#38e8ff;}"
             "h2{margin:0 0 10px;font-size:1rem;color:#93c5fd;}"
+            "h3{margin:12px 0 6px;font-size:0.9rem;color:#cbd5e1;}"
             ".meta{font-size:0.86rem;color:#9db2ce;line-height:1.55;}"
             "label{display:block;font-size:0.84rem;color:#cbd5e1;margin:10px 0 4px;}"
             "input[type=text],input[type=password],input[type=number],textarea,select{width:100%;box-sizing:border-box;padding:10px;"
@@ -241,6 +318,7 @@ private:
             "font-weight:600;cursor:pointer;background:#06b6d4;color:#06121f;}"
             ".btn2{background:#1e293b;color:#e2e8f0;border:1px solid #33486b;margin-top:8px;}"
             ".btnPink{background:#ec4899;color:#fff;}"
+            ".btnRed{background:#ef4444;color:#fff;}"
             ".btnMini{padding:7px 6px;font-size:0.78rem;margin-top:6px;background:#1e293b;color:#67e8f9;border:1px solid #33486b;}"
             ".voicebox{margin-top:12px;padding:10px;border-radius:10px;background:#0c1322;border:1px solid #22324d;}"
             "#chatlog,#loralog{min-height:80px;max-height:220px;overflow-y:auto;background:#0c1322;border:1px solid #22324d;"
@@ -249,11 +327,12 @@ private:
             ".ltx{color:#f472b6;margin-bottom:7px;}.lrx{color:#4ade80;margin-bottom:7px;}"
             ".lmeta{font-size:0.76rem;color:#8aa0bc;}"
             ".hint{font-size:0.78rem;color:#8aa0bc;margin-top:6px;line-height:1.4;}"
-            ".tblwrap{overflow-x:auto;margin-top:8px;}"
-            "table{width:100%;border-collapse:collapse;font-size:0.84rem;}"
-            "th,td{padding:7px 6px;border-bottom:1px solid #22324d;text-align:left;white-space:nowrap;}"
-            "th{color:#93c5fd;font-weight:600;}"
+            ".tblwrap{overflow-x:auto;margin-top:6px;max-height:220px;overflow-y:auto;}"
+            "table{width:100%;border-collapse:collapse;font-size:0.81rem;}"
+            "th,td{padding:6px 5px;border-bottom:1px solid #22324d;text-align:left;white-space:nowrap;}"
+            "th{color:#93c5fd;font-weight:600;position:sticky;top:0;background:#141d2e;}"
             "tr.near td{color:#fde047;font-weight:600;}"
+            "tr.warn td{color:#fca5a5;font-weight:600;}"
             "</style></head><body>"
         );
 
@@ -307,6 +386,7 @@ private:
             );
         }
 
+        // Bloco LoRa / Meshtastic (disponivel online e off-grid)
         html += F(
             "<div class='card'><h2>Radio Meshtastic / LoRa (Wio-SX1262)</h2>"
             "<div id='loraMeta' class='meta'>Verificando radio SX1262...</div>"
@@ -318,6 +398,26 @@ private:
             "<div><button id='loraAnnBtn' class='btn2' style='margin-top:10px' type='button' onclick=\"sendLora('announce')\">Anunciar No</button></div>"
             "</div>"
             "<div id='loraFeedback' class='hint'>Meshtastic LongFast: BW 250 kHz | SF11 | CR 4/5 | SW 0x2B | Chave AQ==.</div>"
+            "</div>"
+        );
+
+        // Bloco Auditoria Passiva Wi-Fi & BLE (disponivel online e off-grid)
+        html += F(
+            "<div class='card'><h2>Auditoria Wi-Fi e BLE (Passiva)</h2>"
+            "<div id='auditMeta' class='meta'>Toque em um dos botoes abaixo para varrer o ambiente 2.4 GHz.</div>"
+            "<div class='row'>"
+            "<div><button id='scanWifiBtn' class='btnRed' type='button' onclick=\"runAudit('wifi')\">Varrer Wi-Fi</button></div>"
+            "<div><button id='scanBleBtn' class='btn2' style='margin-top:10px' type='button' onclick=\"runAudit('ble')\">Varrer BLE (4s)</button></div>"
+            "</div>"
+            "<h3>Redes Wi-Fi (2.4 GHz)</h3>"
+            "<div class='tblwrap'><table><thead><tr>"
+            "<th>SSID</th><th>Ch</th><th>Sinal</th><th>Seg</th><th>MAC</th>"
+            "</tr></thead><tbody id='wifiAuditBody'></tbody></table></div>"
+            "<h3>Dispositivos BLE</h3>"
+            "<div class='tblwrap'><table><thead><tr>"
+            "<th>Nome</th><th>Fabricante/Tipo</th><th>Sinal</th><th>MAC</th>"
+            "</tr></thead><tbody id='bleAuditBody'></tbody></table></div>"
+            "<div class='hint'>Modo somente leitura para diagnostico de canais, seguranca Wi-Fi e presenca BLE.</div>"
             "</div>"
         );
 
@@ -359,9 +459,9 @@ private:
 
         html += "<label>Atalhos de Frequencia Meshtastic (LongFast):</label>";
         html += "<div class='row'>"
+                "<div><button type='button' class='btnMini' onclick=\"setMeshFreq('903.875')\">BR_902 (903.875)</button></div>"
                 "<div><button type='button' class='btnMini' onclick=\"setMeshFreq('906.875')\">US (906.875)</button></div>"
                 "<div><button type='button' class='btnMini' onclick=\"setMeshFreq('919.875')\">ANZ (919.875)</button></div>"
-                "<div><button type='button' class='btnMini' onclick=\"setMeshFreq('903.875')\">BR_902 (903.875)</button></div>"
                 "</div>";
 
         html += "<div class='row'><div><label>Freq (MHz)</label>";
@@ -378,6 +478,7 @@ private:
             html += "<button class='btn2' type='submit'>Atualizar Localizacao por IP</button></form>";
         }
 
+        // Scripts LoRa + Auditoria (sempre ativos, inclusive em modo Off-Grid AP)
         html += F(
             "<script>"
             "function setMeshFreq(val){"
@@ -437,7 +538,64 @@ private:
             "  }catch(e){fb.textContent='Erro ao comunicar com a placa.';}"
             "  finally{b1.disabled=false; b2.disabled=false; if(b3) b3.disabled=false;}"
             "}"
+            "function renderAudit(j){"
+            "  const meta=document.getElementById('auditMeta');"
+            "  const wb=document.getElementById('wifiAuditBody');"
+            "  const bb=document.getElementById('bleAuditBody');"
+            "  if(!meta || !wb || !bb) return;"
+            "  const wStr=j.wifiValid?(j.wifiCount+' redes ('+j.openCount+' abertas)'):'Wi-Fi: nao varrido';"
+            "  const bStr=j.bleValid?(j.bleCount+' BLE ('+j.trackerCount+' tags/beacons)'):'BLE: nao varrido';"
+            "  meta.textContent=wStr+' | '+bStr;"
+            "  wb.innerHTML='';"
+            "  if(!j.wifi || j.wifi.length===0){"
+            "    const tr=document.createElement('tr'); const td=document.createElement('td');"
+            "    td.colSpan=5; td.style.textAlign='center'; td.style.color='#8aa0bc';"
+            "    td.textContent='Nenhuma varredura Wi-Fi carregada.'; tr.appendChild(td); wb.appendChild(tr);"
+            "  }else{"
+            "    j.wifi.forEach(w=>{"
+            "      const tr=document.createElement('tr'); if(w.weak) tr.className='warn';"
+            "      [w.ssid, w.ch, w.rssi+' dBm', w.auth, w.bssid].forEach(v=>{"
+            "        const td=document.createElement('td'); td.textContent=v; tr.appendChild(td);"
+            "      });"
+            "      wb.appendChild(tr);"
+            "    });"
+            "  }"
+            "  bb.innerHTML='';"
+            "  if(!j.ble || j.ble.length===0){"
+            "    const tr=document.createElement('tr'); const td=document.createElement('td');"
+            "    td.colSpan=4; td.style.textAlign='center'; td.style.color='#8aa0bc';"
+            "    td.textContent='Nenhuma varredura BLE carregada.'; tr.appendChild(td); bb.appendChild(tr);"
+            "  }else{"
+            "    j.ble.forEach(b=>{"
+            "      const tr=document.createElement('tr'); if(b.tracker) tr.className='near';"
+            "      [b.name, b.vendor, b.rssi+' dBm', b.mac].forEach(v=>{"
+            "        const td=document.createElement('td'); td.textContent=v; tr.appendChild(td);"
+            "      });"
+            "      bb.appendChild(tr);"
+            "    });"
+            "  }"
+            "}"
+            "async function loadAudit(){"
+            "  try{const r=await fetch('/api/audit'); const j=await r.json(); renderAudit(j);}catch(e){}"
+            "}"
+            "async function runAudit(kind){"
+            "  const meta=document.getElementById('auditMeta');"
+            "  const bw=document.getElementById('scanWifiBtn');"
+            "  const bb=document.getElementById('scanBleBtn');"
+            "  bw.disabled=true; bb.disabled=true;"
+            "  meta.textContent=(kind==='wifi')?'Varrendo redes Wi-Fi 2.4 GHz...':'Varrendo dispositivos BLE (4s)...';"
+            "  try{"
+            "    const r=await fetch(kind==='wifi'?'/api/audit/wifi':'/api/audit/ble',{method:'POST'});"
+            "    const j=await r.json();"
+            "    renderAudit(j);"
+            "  }catch(e){"
+            "    meta.textContent='Erro ao executar varredura. Tente novamente.';"
+            "  }finally{"
+            "    bw.disabled=false; bb.disabled=false;"
+            "  }"
+            "}"
             "loadLora();"
+            "loadAudit();"
             "setInterval(loadLora,3500);"
             "</script>"
         );
@@ -667,19 +825,25 @@ public:
                WeatherService &weatherSvc,
                RadarService &radarSvc,
                LoraService &loraSvc,
+               AuditService &auditSvc,
                std::function<String(const String&)> onChat,
                std::function<void()> onRadarRefresh,
                std::function<bool(const String&, String&)> onLoraSend,
-               std::function<bool(String&)> onLoraAnnounce) {
+               std::function<bool(String&)> onLoraAnnounce,
+               std::function<bool()> onWifiScan,
+               std::function<bool()> onBleScan) {
         cfg                 = &appCfg;
         loc                 = &locSvc;
         weather             = &weatherSvc;
         radar               = &radarSvc;
         lora                = &loraSvc;
+        audit               = &auditSvc;
         chatHandler         = onChat;
         radarRefreshHandler = onRadarRefresh;
         loraSendHandler     = onLoraSend;
         loraAnnounceHandler = onLoraAnnounce;
+        wifiScanHandler     = onWifiScan;
+        bleScanHandler      = onBleScan;
         connectOrStartPortal();
     }
 

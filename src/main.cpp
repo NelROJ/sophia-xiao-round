@@ -11,6 +11,7 @@
 #include "radar_service.h"
 #include "gemini_service.h"
 #include "lora_service.h"
+#include "audit_service.h"
 #include "web_portal.h"
 
 // Flag de interrupcao DIO1 do SX1262 (usada por lora_service.h)
@@ -28,6 +29,7 @@ WeatherService weatherService;
 RadarService radarService;
 GeminiService geminiService;
 LoraService loraService;
+AuditService auditService;
 WebPortal webPortal;
 
 // =========================================================================
@@ -66,6 +68,7 @@ constexpr uint16_t COL_BLUE    = 0x3A5F;
 constexpr uint16_t COL_GREEN   = 0x07E8;
 constexpr uint16_t COL_PURPLE  = 0xB81F;
 constexpr uint16_t COL_DIM     = 0x31A6;
+constexpr uint16_t COL_MUTED   = 0xB596;
 constexpr uint16_t COL_WHITE   = 0xFFFF;
 
 AppScreen currentScreen = SCREEN_SOPHIA;
@@ -91,7 +94,7 @@ uint32_t touchDownMs  = 0;
 int16_t lastTouchX    = 120;
 int16_t lastTouchY    = 120;
 
-// Bateria, RTC, NTP, Clima, Radar e LoRa/Meshtastic
+// Bateria, RTC, NTP, Clima, Radar, LoRa e Auditoria Wi-Fi/BLE
 float batteryVolts        = 0.0f;
 int batteryPercent        = 100;
 char rtcTimeStr[8]        = "--:--";
@@ -107,6 +110,10 @@ uint32_t loraFlashUntilMs = 0;
 String loraFlashBanner    = "";
 bool initialNodeAnnounced = false;
 uint32_t bootAtMs         = 0;
+
+uint8_t auditTab          = 0; // 0 = Wi-Fi, 1 = BLE
+int selectedWifiIdx       = 0;
+int selectedBleIdx        = 0;
 
 // =========================================================================
 // UTILITARIOS
@@ -202,7 +209,7 @@ bool readTouch(int16_t &x, int16_t &y) {
 }
 
 // =========================================================================
-// SERVICOS DE REDE E RADIO (NTP, CLIMA, RADAR, GEMINI E MESHTASTIC/LORA)
+// SERVICOS DE REDE, RADIO E AUDITORIA
 // =========================================================================
 void triggerWeatherFetch() {
     LocationData loc = locationService.getCurrent(appConfig);
@@ -233,6 +240,34 @@ void triggerRadarFetch() {
     }
 
     busyFetching = false;
+}
+
+bool triggerWifiAuditScan() {
+    lastActivityMs = millis();
+    busyFetching = true;
+    busyLabel = "Varrendo Wi-Fi...";
+    renderCurrentFrame();
+
+    bool ok = auditService.scanWifi();
+    selectedWifiIdx = 0;
+
+    busyFetching = false;
+    renderCurrentFrame();
+    return ok;
+}
+
+bool triggerBleAuditScan() {
+    lastActivityMs = millis();
+    busyFetching = true;
+    busyLabel = "Varrendo BLE (4s)...";
+    renderCurrentFrame();
+
+    bool ok = auditService.scanBle();
+    selectedBleIdx = 0;
+
+    busyFetching = false;
+    renderCurrentFrame();
+    return ok;
 }
 
 bool onWebLoraSend(const String &msg, String &errOut) {
@@ -330,7 +365,15 @@ String buildLiveContext() {
         if (loraService.getLastRx(lastRx)) {
             ctx += ", ultima mensagem recebida as " + String(lastRx.timeStr) + ": \"" + lastRx.text + "\"";
         }
-        ctx += ".";
+        ctx += ". ";
+    }
+    if (auditService.hasWifiScan()) {
+        ctx += "Auditoria Wi-Fi: " + String(auditService.getWifiCount()) + " redes (" +
+               String(auditService.getOpenWifiCount()) + " abertas). ";
+    }
+    if (auditService.hasBleScan()) {
+        ctx += "Auditoria BLE: " + String(auditService.getBleCount()) + " dispositivos (" +
+               String(auditService.getBleTrackerCount()) + " tags/beacons).";
     }
     return ctx;
 }
@@ -417,8 +460,8 @@ void handleTouch() {
 
         if (dur < 25) return;
 
-        // Topo: alterna brilho
-        if (lastTouchY < 60) {
+        // Topo (relogio): alterna brilho sem conflitar com as abas da tela NET/BLE
+        if (lastTouchY < 54) {
             brightnessIdx = (brightnessIdx + 1) % 3;
             tft.setBrightness(brightnessLevels[brightnessIdx]);
             return;
@@ -471,6 +514,24 @@ void handleTouch() {
             } else {
                 triggerQuickLoraPing();
             }
+        } else if (currentScreen == SCREEN_AUDIT) {
+            if (dur >= 700) {
+                if (auditTab == 0) triggerWifiAuditScan();
+                else triggerBleAuditScan();
+            } else if (lastTouchY < 82) {
+                // Faixa das abas [WI-FI] [BLE]
+                auditTab = (lastTouchX < 120) ? 0 : 1;
+            } else {
+                if (auditTab == 0) {
+                    int total = auditService.getWifiCount();
+                    if (total == 0) triggerWifiAuditScan();
+                    else selectedWifiIdx = (selectedWifiIdx + 1) % total;
+                } else {
+                    int total = auditService.getBleCount();
+                    if (total == 0) triggerBleAuditScan();
+                    else selectedBleIdx = (selectedBleIdx + 1) % total;
+                }
+            }
         } else if (currentScreen == SCREEN_CONFIG) {
             if (webPortal.getState() != NET_PORTAL_AP) {
                 webPortal.startAP();
@@ -480,7 +541,7 @@ void handleTouch() {
 }
 
 // =========================================================================
-// MOTOR GRAFICO — HUD, SOPHIA, RADAR, CLIMA E LORA/MESHTASTIC
+// MOTOR GRAFICO — HUD, SOPHIA, RADAR, CLIMA, LORA E AUDITORIA NET/BLE
 // =========================================================================
 uint16_t getMoodColor() {
     switch (currentMood) {
@@ -541,7 +602,6 @@ void drawHUD(uint16_t accent) {
     canvas.setTextColor(COL_WHITE, COL_BG);
     canvas.drawString(rtcTimeStr, 120, 24);
 
-    // Ponto direito: Wi-Fi/AP | Ponto esquerdo: status do radio (ciano=Meshtastic, rosa=LoRa puro)
     uint16_t netDot = COL_DIM;
     if (webPortal.getState() == NET_CONNECTED)      netDot = COL_GREEN;
     else if (webPortal.getState() == NET_PORTAL_AP) netDot = COL_GOLD;
@@ -909,16 +969,155 @@ void drawLoraScreen() {
     drawHUD(accent);
 }
 
-void drawModulePlaceholder(const char* title, const char* subtitle, uint16_t accent) {
-    canvas.drawCircle(120, 114, 46, accent);
-    canvas.drawCircle(120, 114, 45, accent);
+void drawAuditScreen() {
+    uint16_t accent = (auditTab == 0) ? TFT_RED : COL_BLUE;
     canvas.setTextDatum(middle_center);
-    canvas.setFont(&fonts::Font4);
-    canvas.setTextColor(COL_WHITE, COL_BG);
-    canvas.drawString(title, 120, 104);
     canvas.setFont(&fonts::Font2);
-    canvas.setTextColor(accent, COL_BG);
-    canvas.drawString(subtitle, 120, 132);
+
+    // Resumo no topo (y = 44)
+    char topBuf[32];
+    if (auditTab == 0) {
+        if (auditService.hasWifiScan()) {
+            snprintf(topBuf, sizeof(topBuf), "WiFi:%d | Ab:%d",
+                     auditService.getWifiCount(), auditService.getOpenWifiCount());
+        } else {
+            snprintf(topBuf, sizeof(topBuf), "Auditoria Wi-Fi");
+        }
+    } else {
+        if (auditService.hasBleScan()) {
+            snprintf(topBuf, sizeof(topBuf), "BLE:%d | Tags:%d",
+                     auditService.getBleCount(), auditService.getBleTrackerCount());
+        } else {
+            snprintf(topBuf, sizeof(topBuf), "Auditoria BLE");
+        }
+    }
+    canvas.setTextColor((auditTab == 0 && auditService.getOpenWifiCount() > 0) ? COL_GOLD : COL_WHITE, COL_BG);
+    canvas.drawString(topBuf, 120, 44);
+
+    // Abas tocaveis [WI-FI] [BLE] (y = 57..74, abaixo da faixa de brilho y < 54)
+    uint16_t wBg = (auditTab == 0) ? TFT_RED : COL_PANEL;
+    uint16_t bBg = (auditTab == 1) ? COL_BLUE : COL_PANEL;
+    canvas.fillRoundRect(66, 57, 52, 17, 5, wBg);
+    canvas.fillRoundRect(122, 57, 52, 17, 5, bBg);
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextColor(COL_WHITE, wBg);
+    canvas.drawString("WI-FI", 92, 65);
+    canvas.setTextColor(COL_WHITE, bBg);
+    canvas.drawString("BLE", 148, 65);
+
+    // Estado de varredura em andamento
+    if (busyFetching) {
+        canvas.fillRoundRect(32, 108, 176, 62, 8, COL_PANEL);
+        canvas.drawRoundRect(32, 108, 176, 62, 8, COL_GOLD);
+        canvas.setFont(&fonts::Font2);
+        canvas.setTextColor(COL_GOLD, COL_PANEL);
+        canvas.drawString(busyLabel, 120, 130);
+        canvas.setFont(&fonts::Font0);
+        canvas.setTextColor(COL_WHITE, COL_PANEL);
+        canvas.drawString("Aguarde alguns segundos", 120, 150);
+        drawHUD(accent);
+        return;
+    }
+
+    if (auditTab == 0) {
+        // ---- ABA WI-FI ----
+        int total = auditService.getWifiCount();
+        if (total > 0 && selectedWifiIdx >= total) selectedWifiIdx = 0;
+
+        // Grafico de congestionamento dos canais 1..13 (y = 80..96)
+        int selCh = (total > 0) ? auditService.getWifi(selectedWifiIdx).channel : 0;
+        int maxCnt = 1;
+        for (int ch = 1; ch <= 13; ch++) {
+            if (auditService.getChannelCount(ch) > maxCnt) maxCnt = auditService.getChannelCount(ch);
+        }
+        for (int ch = 1; ch <= 13; ch++) {
+            int bx = 44 + (ch - 1) * 12;
+            int cnt = auditService.getChannelCount(ch);
+            int bh = (cnt > 0) ? max(3, (cnt * 16) / maxCnt) : 2;
+            uint16_t bCol = (ch == selCh) ? COL_GOLD : ((cnt >= 3) ? TFT_RED : ((cnt > 0) ? COL_CYAN : COL_DIM));
+            canvas.fillRect(bx, 96 - bh, 8, bh, bCol);
+        }
+        canvas.setFont(&fonts::Font0);
+        canvas.setTextColor(COL_MUTED, COL_BG);
+        canvas.drawString("1", 48, 101);
+        canvas.drawString("6", 108, 101);
+        canvas.drawString("11", 168, 101);
+
+        // Cartao ampliado da rede selecionada (y = 108..170, altura 62px)
+        canvas.fillRoundRect(28, 108, 184, 62, 8, COL_PANEL);
+        canvas.drawRoundRect(28, 108, 184, 62, 8, accent);
+
+        if (total > 0) {
+            const WifiAuditEntry &w = auditService.getWifi(selectedWifiIdx);
+            canvas.setFont(&fonts::Font2);
+            String title = String(selectedWifiIdx + 1) + "/" + String(total) + " " + stripAccents(w.ssid);
+            canvas.setTextColor(w.isWeak ? COL_GOLD : COL_WHITE, COL_PANEL);
+            canvas.drawString(title.substring(0, 19), 120, 122);
+
+            char det[32];
+            snprintf(det, sizeof(det), "Ch%d | %ddBm | %s", w.channel, w.rssi, w.auth);
+            canvas.setTextColor(w.isWeak ? TFT_RED : COL_CYAN, COL_PANEL);
+            canvas.drawString(det, 120, 141);
+
+            canvas.setFont(&fonts::Font0);
+            canvas.setTextColor(COL_MUTED, COL_PANEL);
+            canvas.drawString(w.bssid, 120, 159);
+        } else {
+            canvas.setFont(&fonts::Font2);
+            canvas.setTextColor(COL_WHITE, COL_PANEL);
+            canvas.drawString("Nenhuma rede lida", 120, 131);
+            canvas.setFont(&fonts::Font0);
+            canvas.setTextColor(COL_GOLD, COL_PANEL);
+            canvas.drawString("Toque centro para varrer", 120, 151);
+        }
+    } else {
+        // ---- ABA BLE ----
+        int total = auditService.getBleCount();
+        if (total > 0 && selectedBleIdx >= total) selectedBleIdx = 0;
+
+        // Barra de sinal do dispositivo BLE selecionado (y = 83..95)
+        canvas.fillRoundRect(44, 83, 152, 12, 4, COL_PANEL);
+        if (total > 0) {
+            const BleAuditEntry &b = auditService.getBle(selectedBleIdx);
+            int pct = constrain(map(b.rssi, -100, -35, 8, 150), 8, 150);
+            uint16_t sCol = b.isTracker ? COL_GOLD : ((b.rssi > -65) ? COL_GREEN : COL_CYAN);
+            canvas.fillRoundRect(45, 84, pct, 10, 3, sCol);
+        }
+
+        // Cartao ampliado do dispositivo selecionado (y = 108..170, altura 62px)
+        canvas.fillRoundRect(28, 108, 184, 62, 8, COL_PANEL);
+        canvas.drawRoundRect(28, 108, 184, 62, 8, accent);
+
+        if (total > 0) {
+            const BleAuditEntry &b = auditService.getBle(selectedBleIdx);
+            canvas.setFont(&fonts::Font2);
+            String title = String(selectedBleIdx + 1) + "/" + String(total) + " " + stripAccents(b.name);
+            canvas.setTextColor(b.isTracker ? COL_GOLD : COL_WHITE, COL_PANEL);
+            canvas.drawString(title.substring(0, 19), 120, 122);
+
+            char det[34];
+            snprintf(det, sizeof(det), "%s | %ddBm", b.vendor, b.rssi);
+            canvas.setTextColor(b.isTracker ? COL_GOLD : COL_CYAN, COL_PANEL);
+            canvas.drawString(String(det).substring(0, 21), 120, 141);
+
+            canvas.setFont(&fonts::Font0);
+            canvas.setTextColor(COL_MUTED, COL_PANEL);
+            canvas.drawString(b.mac, 120, 159);
+        } else {
+            canvas.setFont(&fonts::Font2);
+            canvas.setTextColor(COL_WHITE, COL_PANEL);
+            canvas.drawString("Nenhum BLE lido", 120, 131);
+            canvas.setFont(&fonts::Font0);
+            canvas.setTextColor(COL_GOLD, COL_PANEL);
+            canvas.drawString("Toque centro para varrer", 120, 151);
+        }
+    }
+
+    // Dica inferior compacta com margem limpa entre o cartao (170) e NET/BLE (190)
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.drawString("Toque: Prox | Seg: Scan", 120, 180);
+
     drawHUD(accent);
 }
 
@@ -982,7 +1181,7 @@ void renderCurrentFrame() {
             drawLoraScreen();
             break;
         case SCREEN_AUDIT:
-            drawModulePlaceholder("AUDIT", "Wi-Fi/BLE (Fase 5)", TFT_RED);
+            drawAuditScreen();
             break;
         case SCREEN_CONFIG:
             drawConfigScreen();
@@ -1000,7 +1199,7 @@ void renderCurrentFrame() {
 void setup() {
     Serial.begin(115200);
     delay(600);
-    Serial.println("\n=== SOPHIA XIAO ROUND — FASE 4 (MESHTASTIC + LORA) ===");
+    Serial.println("\n=== SOPHIA XIAO ROUND — FASE 5 (NET/BLE AUDIT) ===");
 
     pinMode(PIN_TFT_CS, OUTPUT);  digitalWrite(PIN_TFT_CS, HIGH);
     pinMode(PIN_SD_CS, OUTPUT);   digitalWrite(PIN_SD_CS, HIGH);
@@ -1020,10 +1219,10 @@ void setup() {
     tft.setTextDatum(middle_center);
     tft.setFont(&fonts::Font4);
     tft.setTextColor(TFT_CYAN, TFT_NAVY);
-    tft.drawString("SOPHIA F4", 120, 108);
+    tft.drawString("SOPHIA F5", 120, 108);
     tft.setFont(&fonts::Font2);
     tft.setTextColor(TFT_WHITE, TFT_NAVY);
-    tft.drawString("Meshtastic LongFast", 120, 144);
+    tft.drawString("Mesh + Audit WiFi/BLE", 120, 144);
 
     canvas.setPsram(true);
     canvas.setColorDepth(16);
@@ -1044,10 +1243,13 @@ void setup() {
         weatherService,
         radarService,
         loraService,
+        auditService,
         onWebChatMessage,
         triggerRadarFetch,
         onWebLoraSend,
-        onWebLoraAnnounce
+        onWebLoraAnnounce,
+        triggerWifiAuditScan,
+        triggerBleAuditScan
     );
 
     updateRTC();
@@ -1060,7 +1262,6 @@ void loop() {
     webPortal.loop();
     handleNetworkServices();
 
-    // Envia um NodeInfo inicial 4s apos o boot para aparecer na lista do Cardputer/LILYGO
     if (!initialNodeAnnounced && loraService.isReady() && loraService.isMeshMode() && (millis() - bootAtMs > 4000)) {
         initialNodeAnnounced = true;
         String err;
