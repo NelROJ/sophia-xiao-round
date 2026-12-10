@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <SPI.h>
 #include <math.h>
 #include <time.h>
 #include "pins.h"
@@ -9,7 +10,11 @@
 #include "weather_service.h"
 #include "radar_service.h"
 #include "gemini_service.h"
+#include "lora_service.h"
 #include "web_portal.h"
+
+// Flag de interrupcao DIO1 do SX1262 (usada por lora_service.h)
+volatile bool g_loraDio1Flag = false;
 
 // =========================================================================
 // OBJETOS GLOBAIS
@@ -22,6 +27,7 @@ LocationService locationService;
 WeatherService weatherService;
 RadarService radarService;
 GeminiService geminiService;
+LoraService loraService;
 WebPortal webPortal;
 
 // =========================================================================
@@ -68,7 +74,7 @@ SophiaMood currentMood  = MOOD_CALM;
 uint8_t brightnessLevels[3] = {240, 140, 55};
 uint8_t brightnessIdx = 0;
 
-// Animação da Sophia e resumo da última resposta
+// Animacao da Sophia e resumo da ultima resposta
 float eyeOffsetX = 0.0f, eyeOffsetY = 0.0f;
 float targetEyeX = 0.0f, targetEyeY = 0.0f;
 uint32_t nextLookMs     = 0;
@@ -85,7 +91,7 @@ uint32_t touchDownMs  = 0;
 int16_t lastTouchX    = 120;
 int16_t lastTouchY    = 120;
 
-// Bateria, RTC, NTP, Clima e Radar
+// Bateria, RTC, NTP, Clima, Radar e LoRa/Meshtastic
 float batteryVolts        = 0.0f;
 int batteryPercent        = 100;
 char rtcTimeStr[8]        = "--:--";
@@ -96,9 +102,14 @@ String busyLabel          = "";
 uint32_t lastWeatherTryMs = 0;
 uint32_t lastRadarTryMs   = 0;
 int selectedAircraftIdx   = 0;
+int selectedLoraMsgIdx    = 0;
+uint32_t loraFlashUntilMs = 0;
+String loraFlashBanner    = "";
+bool initialNodeAnnounced = false;
+uint32_t bootAtMs         = 0;
 
 // =========================================================================
-// UTILITÁRIOS
+// UTILITARIOS
 // =========================================================================
 String stripAccents(const String &in) {
     String out;
@@ -191,7 +202,7 @@ bool readTouch(int16_t &x, int16_t &y) {
 }
 
 // =========================================================================
-// SERVIÇOS DE REDE (NTP, CLIMA, RADAR ADS-B E GEMINI)
+// SERVICOS DE REDE E RADIO (NTP, CLIMA, RADAR, GEMINI E MESHTASTIC/LORA)
 // =========================================================================
 void triggerWeatherFetch() {
     LocationData loc = locationService.getCurrent(appConfig);
@@ -224,6 +235,64 @@ void triggerRadarFetch() {
     busyFetching = false;
 }
 
+bool onWebLoraSend(const String &msg, String &errOut) {
+    lastActivityMs = millis();
+    bool ok = loraService.sendText(msg, rtcTimeStr, errOut);
+    if (ok) {
+        selectedLoraMsgIdx = 0;
+        loraFlashBanner = loraService.isMeshMode() ? "Mesh TX OK!" : "TX enviado!";
+        loraFlashUntilMs = millis() + 2200;
+    } else {
+        loraFlashBanner = "Erro TX LoRa";
+        loraFlashUntilMs = millis() + 2500;
+    }
+    return ok;
+}
+
+bool onWebLoraAnnounce(String &errOut) {
+    lastActivityMs = millis();
+    bool ok = loraService.sendNodeInfo(rtcTimeStr, errOut, true);
+    if (ok) {
+        selectedLoraMsgIdx = 0;
+        loraFlashBanner = "NodeInfo enviado!";
+        loraFlashUntilMs = millis() + 2400;
+    } else {
+        loraFlashBanner = "Erro NodeInfo";
+        loraFlashUntilMs = millis() + 2400;
+    }
+    return ok;
+}
+
+void triggerQuickLoraPing() {
+    if (!loraService.isReady()) {
+        loraFlashBanner = "Reiniciando SX1262...";
+        loraFlashUntilMs = millis() + 2000;
+        renderCurrentFrame();
+        loraService.begin(appConfig.loraMeshMode, appConfig.loraNodeName,
+                          appConfig.loraFreqMhz, appConfig.loraSf, appConfig.loraPowerDbm);
+        return;
+    }
+
+    String pingMsg = "[" + appConfig.loraNodeName + "] PING " + String(rtcTimeStr);
+    if (weatherService.getData().valid) {
+        pingMsg += " " + String(weatherService.getData().tempC, 0) + "C";
+    }
+
+    loraFlashBanner = "Transmitindo PING...";
+    loraFlashUntilMs = millis() + 1500;
+    renderCurrentFrame();
+
+    String err;
+    if (loraService.sendText(pingMsg, rtcTimeStr, err)) {
+        selectedLoraMsgIdx = 0;
+        loraFlashBanner = "PING enviado!";
+        loraFlashUntilMs = millis() + 2200;
+    } else {
+        loraFlashBanner = "Erro TX LoRa";
+        loraFlashUntilMs = millis() + 2500;
+    }
+}
+
 String buildLiveContext() {
     LocationData loc = locationService.getCurrent(appConfig);
     const WeatherData &w = weatherService.getData();
@@ -236,8 +305,6 @@ String buildLiveContext() {
         ctx += "Clima atual: " + String(w.tempC, 1) + " C, sensacao " + String(w.feelsC, 1) +
                " C, " + String(WeatherService::codeToText(w.code)) +
                ", umidade " + String(w.humidity) + "%, vento " + String(w.windKmh, 0) + " km/h. ";
-    } else {
-        ctx += "Clima atual: ainda nao carregado. ";
     }
     if (radarService.isValid()) {
         int n = radarService.getCount();
@@ -252,6 +319,17 @@ String buildLiveContext() {
             }
             ctx += ")";
         }
+        ctx += ". ";
+    }
+    if (loraService.isReady()) {
+        ctx += String(loraService.isMeshMode() ? "Meshtastic LongFast" : "LoRa Puro") +
+               " em " + String(loraService.getFreqMhz(), 3) + " MHz (ID " + loraService.getNodeIdHex() +
+               ", TX " + String(loraService.getTxCount()) + ", RX " + String(loraService.getRxCount()) +
+               ", nos conhecidos " + String(loraService.getPeerCount()) + ")";
+        LoraMessage lastRx;
+        if (loraService.getLastRx(lastRx)) {
+            ctx += ", ultima mensagem recebida as " + String(lastRx.timeStr) + ": \"" + lastRx.text + "\"";
+        }
         ctx += ".";
     }
     return ctx;
@@ -265,7 +343,6 @@ String onWebChatMessage(const String &prompt) {
     targetEyeY = -4;
     renderCurrentFrame();
 
-    // Garante clima atualizado caso ainda nao tenha sido carregado
     if (!weatherService.getData().valid && webPortal.isConnected()) {
         LocationData loc = locationService.getCurrent(appConfig);
         if (loc.valid) {
@@ -353,13 +430,13 @@ void handleTouch() {
             return;
         }
 
-        // Borda direita: próxima tela
+        // Borda direita: proxima tela
         if (lastTouchX > 175) {
             currentScreen = (AppScreen)((currentScreen + 1) % SCREEN_COUNT);
             return;
         }
 
-        // Centro: ação contextual da tela atual
+        // Centro: acao contextual da tela atual
         if (currentScreen == SCREEN_SOPHIA) {
             if (currentMood == MOOD_SPEAKING) {
                 currentMood = MOOD_CALM;
@@ -379,12 +456,21 @@ void handleTouch() {
                 triggerRadarFetch();
             } else {
                 selectedAircraftIdx = (selectedAircraftIdx + 1) % total;
-                Serial.printf("[RADAR] Voo %d/%d: %s\n",
-                              selectedAircraftIdx + 1, total,
-                              radarService.getAircraft(selectedAircraftIdx).callsign);
             }
         } else if (currentScreen == SCREEN_WEATHER) {
             triggerWeatherFetch();
+        } else if (currentScreen == SCREEN_LORA) {
+            int total = loraService.getMessageCount();
+            if (dur >= 700) {
+                if (total > 1) {
+                    selectedLoraMsgIdx = (selectedLoraMsgIdx + 1) % total;
+                } else if (loraService.isMeshMode()) {
+                    String err;
+                    onWebLoraAnnounce(err);
+                }
+            } else {
+                triggerQuickLoraPing();
+            }
         } else if (currentScreen == SCREEN_CONFIG) {
             if (webPortal.getState() != NET_PORTAL_AP) {
                 webPortal.startAP();
@@ -394,7 +480,7 @@ void handleTouch() {
 }
 
 // =========================================================================
-// MOTOR GRÁFICO — HUD, SOPHIA, RADAR ADS-B E CLIMA
+// MOTOR GRAFICO — HUD, SOPHIA, RADAR, CLIMA E LORA/MESHTASTIC
 // =========================================================================
 uint16_t getMoodColor() {
     switch (currentMood) {
@@ -455,10 +541,17 @@ void drawHUD(uint16_t accent) {
     canvas.setTextColor(COL_WHITE, COL_BG);
     canvas.drawString(rtcTimeStr, 120, 24);
 
+    // Ponto direito: Wi-Fi/AP | Ponto esquerdo: status do radio (ciano=Meshtastic, rosa=LoRa puro)
     uint16_t netDot = COL_DIM;
     if (webPortal.getState() == NET_CONNECTED)      netDot = COL_GREEN;
     else if (webPortal.getState() == NET_PORTAL_AP) netDot = COL_GOLD;
     canvas.fillCircle(152, 24, 3, netDot);
+
+    uint16_t loraDot = COL_DIM;
+    if (loraService.isReady()) {
+        loraDot = loraService.isMeshMode() ? COL_CYAN : COL_PINK;
+    }
+    canvas.fillCircle(88, 24, 3, loraDot);
 
     int startX = 120 - ((SCREEN_COUNT - 1) * 10) / 2;
     for (int i = 0; i < SCREEN_COUNT; i++) {
@@ -467,7 +560,11 @@ void drawHUD(uint16_t accent) {
     }
 
     canvas.setTextColor(accent, COL_BG);
-    canvas.drawString(SCREEN_NAMES[currentScreen], 120, 198);
+    if (currentScreen == SCREEN_LORA && loraService.isMeshMode()) {
+        canvas.drawString("MESHTASTIC", 120, 198);
+    } else {
+        canvas.drawString(SCREEN_NAMES[currentScreen], 120, 198);
+    }
 }
 
 void drawEye(int cx, int cy, uint16_t accent) {
@@ -497,14 +594,13 @@ void drawEye(int cx, int cy, uint16_t accent) {
     }
 }
 
-void drawWrappedSnippet(const String &text, int yStart, uint16_t color) {
+void drawWrappedSnippet(const String &text, int yStart, uint16_t color, uint16_t bgCol = COL_BG, int maxLines = 3, int maxChars = 22) {
     canvas.setTextDatum(middle_center);
     canvas.setFont(&fonts::Font2);
-    canvas.setTextColor(color, COL_BG);
+    canvas.setTextColor(color, bgCol);
 
-    const int maxChars = 22;
     int idx = 0;
-    for (int line = 0; line < 3 && idx < (int)text.length(); line++) {
+    for (int line = 0; line < maxLines && idx < (int)text.length(); line++) {
         int end = min((int)text.length(), idx + maxChars);
         if (end < (int)text.length()) {
             int sp = text.lastIndexOf(' ', end);
@@ -512,7 +608,7 @@ void drawWrappedSnippet(const String &text, int yStart, uint16_t color) {
         }
         String part = text.substring(idx, end);
         part.trim();
-        canvas.drawString(part, 120, yStart + line * 17);
+        canvas.drawString(part, 120, yStart + line * 16);
         idx = end;
         while (idx < (int)text.length() && text[idx] == ' ') idx++;
     }
@@ -570,14 +666,12 @@ void drawRadarScreen() {
     const int cx = 120;
     const int cy = 114;
 
-    // Anéis concêntricos proporcionais ao raio configurado (ex.: 83, 167 e 250 km)
     for (int r = 25; r <= 75; r += 25) {
         canvas.drawCircle(cx, cy, r, 0x0320);
     }
     canvas.drawLine(cx - 75, cy, cx + 75, cy, 0x0320);
     canvas.drawLine(cx, cy - 75, cx, cy + 75, 0x0320);
 
-    // Pontos cardeais
     canvas.setTextDatum(middle_center);
     canvas.setFont(&fonts::Font0);
     canvas.setTextColor(0x0540, COL_BG);
@@ -585,7 +679,6 @@ void drawRadarScreen() {
     canvas.drawString("O", cx - 68, cy);
     canvas.drawString("L", cx + 68, cy);
 
-    // Feixe giratório do radar
     float angle = (millis() % 3200) * (2.0f * PI / 3200.0f);
     int rx = cx + (int)(sinf(angle) * 73);
     int ry = cy - (int)(cosf(angle) * 73);
@@ -598,7 +691,6 @@ void drawRadarScreen() {
     }
     float maxKm = (float)max(25, radarService.getRadiusKm());
 
-    // 1. Demais voos em ciano
     for (int i = 0; i < n; i++) {
         if (i == selectedAircraftIdx) continue;
         const AircraftInfo &ac = radarService.getAircraft(i);
@@ -612,7 +704,6 @@ void drawRadarScreen() {
         canvas.drawLine(px, py, px + (int)(sinf(trk) * 8), py - (int)(cosf(trk) * 8), COL_CYAN);
     }
 
-    // 2. Voo selecionado em dourado com mira (desenhado por cima)
     if (n > 0) {
         const AircraftInfo &sel = radarService.getAircraft(selectedAircraftIdx);
         float rPx = (sel.distKm / maxKm) * 72.0f;
@@ -626,7 +717,6 @@ void drawRadarScreen() {
         canvas.drawLine(px, py, px + (int)(sinf(trk) * 10), py - (int)(cosf(trk) * 10), COL_GOLD);
     }
 
-    // 3. Cabeçalho e painel legível de telemetria
     canvas.setFont(&fonts::Font2);
     if (busyFetching) {
         canvas.fillRoundRect(46, 156, 148, 24, 6, COL_PANEL);
@@ -739,6 +829,86 @@ void drawWeatherScreen() {
     drawHUD(COL_GOLD);
 }
 
+void drawLoraScreen() {
+    uint16_t accent = loraService.isMeshMode() ? COL_CYAN : COL_PINK;
+    canvas.setTextDatum(middle_center);
+    canvas.setFont(&fonts::Font2);
+
+    char headBuf[32];
+    if (loraService.isMeshMode()) {
+        snprintf(headBuf, sizeof(headBuf), "LF %.3fMHz", loraService.getFreqMhz());
+    } else {
+        snprintf(headBuf, sizeof(headBuf), "%.1fMHz SF%d", loraService.getFreqMhz(), loraService.getSf());
+    }
+    canvas.setTextColor(accent, COL_BG);
+    canvas.drawString(headBuf, 120, 50);
+
+    if (!loraService.isReady()) {
+        canvas.fillRoundRect(34, 82, 172, 66, 8, COL_PANEL);
+        canvas.drawRoundRect(34, 82, 172, 66, 8, TFT_RED);
+        canvas.setTextColor(TFT_RED, COL_PANEL);
+        canvas.drawString("SX1262 OFFLINE", 120, 102);
+        canvas.setTextColor(COL_WHITE, COL_PANEL);
+        canvas.drawString(loraService.getStatus(), 120, 124);
+        canvas.setTextColor(COL_DIM, COL_BG);
+        canvas.drawString("Toque centro: Tentar", 120, 172);
+        drawHUD(TFT_RED);
+        return;
+    }
+
+    char statBuf[32];
+    snprintf(statBuf, sizeof(statBuf), "TX:%lu RX:%lu Pkt:%lu",
+             (unsigned long)loraService.getTxCount(),
+             (unsigned long)loraService.getRxCount(),
+             (unsigned long)loraService.getAirRxCount());
+    canvas.setTextColor(COL_GREEN, COL_BG);
+    canvas.drawString(statBuf, 120, 68);
+
+    canvas.fillRoundRect(26, 82, 188, 78, 8, COL_PANEL);
+    canvas.drawRoundRect(26, 82, 188, 78, 8, accent);
+
+    int total = loraService.getMessageCount();
+    if (total > 0) {
+        if (selectedLoraMsgIdx >= total) selectedLoraMsgIdx = 0;
+        const LoraMessage &m = loraService.getMessage(selectedLoraMsgIdx);
+
+        char tagBuf[32];
+        snprintf(tagBuf, sizeof(tagBuf), "%s %d/%d (%s)",
+                 m.isTx ? "TX" : "RX", selectedLoraMsgIdx + 1, total, m.timeStr);
+        canvas.setTextColor(m.isTx ? COL_PINK : COL_GREEN, COL_PANEL);
+        canvas.drawString(tagBuf, 120, 94);
+
+        drawWrappedSnippet(stripAccents(m.text), 112, COL_WHITE, COL_PANEL, 2, 20);
+
+        if (!m.isTx) {
+            char sigBuf[32];
+            snprintf(sigBuf, sizeof(sigBuf), "RSSI %.0fdBm SNR %.1f", m.rssi, m.snr);
+            canvas.setTextColor(COL_GOLD, COL_PANEL);
+            canvas.drawString(sigBuf, 120, 148);
+        } else {
+            canvas.setTextColor(COL_CYAN, COL_PANEL);
+            canvas.drawString(loraService.isMeshMode() ? "Canal 0 (LongFast)" : "LoRa Puro TX", 120, 148);
+        }
+    } else {
+        canvas.setTextColor(COL_CYAN, COL_PANEL);
+        canvas.drawString(loraService.isMeshMode() ? "Escutando Mesh..." : "Escutando canal...", 120, 108);
+        canvas.setTextColor(COL_GOLD, COL_PANEL);
+        canvas.drawString("ID " + loraService.getNodeIdHex(), 120, 128);
+        canvas.setTextColor(COL_DIM, COL_PANEL);
+        canvas.drawString("Nos: " + String(loraService.getPeerCount()), 120, 146);
+    }
+
+    if (millis() < loraFlashUntilMs && loraFlashBanner.length() > 0) {
+        canvas.setTextColor(COL_GOLD, COL_BG);
+        canvas.drawString(loraFlashBanner, 120, 174);
+    } else {
+        canvas.setTextColor(COL_DIM, COL_BG);
+        canvas.drawString("Centro: PING | Seg: Hist", 120, 174);
+    }
+
+    drawHUD(accent);
+}
+
 void drawModulePlaceholder(const char* title, const char* subtitle, uint16_t accent) {
     canvas.drawCircle(120, 114, 46, accent);
     canvas.drawCircle(120, 114, 45, accent);
@@ -779,8 +949,10 @@ void drawConfigScreen() {
     String locLine = String(LocationService::sourceName(loc.source)) + ": " + stripAccents(loc.label).substring(0, 13);
     canvas.drawString(locLine, 120, 120);
 
-    char radLine[24];
-    snprintf(radLine, sizeof(radLine), "Radar: %d km", appConfig.radarRadiusKm);
+    char radLine[28];
+    snprintf(radLine, sizeof(radLine), "%s %.3fMHz",
+             loraService.isMeshMode() ? "Mesh" : "LoRa",
+             loraService.getFreqMhz());
     canvas.drawString(radLine, 120, 138);
 
     bool hasKey = appConfig.geminiKey.length() > 8;
@@ -807,7 +979,7 @@ void renderCurrentFrame() {
             drawWeatherScreen();
             break;
         case SCREEN_LORA:
-            drawModulePlaceholder("LORA", "SX1262 (Fase 4)", COL_PINK);
+            drawLoraScreen();
             break;
         case SCREEN_AUDIT:
             drawModulePlaceholder("AUDIT", "Wi-Fi/BLE (Fase 5)", TFT_RED);
@@ -828,12 +1000,13 @@ void renderCurrentFrame() {
 void setup() {
     Serial.begin(115200);
     delay(600);
-    Serial.println("\n=== SOPHIA XIAO ROUND — FASE 3 COMPLETA ===");
+    Serial.println("\n=== SOPHIA XIAO ROUND — FASE 4 (MESHTASTIC + LORA) ===");
 
-    pinMode(PIN_SD_CS, OUTPUT);
-    digitalWrite(PIN_SD_CS, HIGH);
-    pinMode(PIN_LORA_CS, OUTPUT);
-    digitalWrite(PIN_LORA_CS, HIGH);
+    pinMode(PIN_TFT_CS, OUTPUT);  digitalWrite(PIN_TFT_CS, HIGH);
+    pinMode(PIN_SD_CS, OUTPUT);   digitalWrite(PIN_SD_CS, HIGH);
+    pinMode(PIN_LORA_CS, OUTPUT); digitalWrite(PIN_LORA_CS, HIGH);
+
+    SPI.begin(PIN_SPI_SCK, PIN_SPI_MISO, PIN_SPI_MOSI, -1);
 
     pinMode(PIN_TOUCH_INT, INPUT_PULLUP);
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
@@ -847,10 +1020,10 @@ void setup() {
     tft.setTextDatum(middle_center);
     tft.setFont(&fonts::Font4);
     tft.setTextColor(TFT_CYAN, TFT_NAVY);
-    tft.drawString("SOPHIA F3", 120, 110);
+    tft.drawString("SOPHIA F4", 120, 108);
     tft.setFont(&fonts::Font2);
     tft.setTextColor(TFT_WHITE, TFT_NAVY);
-    tft.drawString("Iturama | 250km", 120, 145);
+    tft.drawString("Meshtastic LongFast", 120, 144);
 
     canvas.setPsram(true);
     canvas.setColorDepth(16);
@@ -862,16 +1035,49 @@ void setup() {
     }
 
     loadAppConfig(appConfig);
-    webPortal.begin(appConfig, locationService, weatherService, radarService, onWebChatMessage, triggerRadarFetch);
+    loraService.begin(appConfig.loraMeshMode, appConfig.loraNodeName,
+                      appConfig.loraFreqMhz, appConfig.loraSf, appConfig.loraPowerDbm);
+
+    webPortal.begin(
+        appConfig,
+        locationService,
+        weatherService,
+        radarService,
+        loraService,
+        onWebChatMessage,
+        triggerRadarFetch,
+        onWebLoraSend,
+        onWebLoraAnnounce
+    );
 
     updateRTC();
     updateBattery();
-    lastActivityMs = millis();
+    bootAtMs = millis();
+    lastActivityMs = bootAtMs;
 }
 
 void loop() {
     webPortal.loop();
     handleNetworkServices();
+
+    // Envia um NodeInfo inicial 4s apos o boot para aparecer na lista do Cardputer/LILYGO
+    if (!initialNodeAnnounced && loraService.isReady() && loraService.isMeshMode() && (millis() - bootAtMs > 4000)) {
+        initialNodeAnnounced = true;
+        String err;
+        loraService.sendNodeInfo(rtcTimeStr, err, false);
+    }
+
+    if (loraService.loop(rtcTimeStr)) {
+        selectedLoraMsgIdx = 0;
+        loraFlashBanner = "Nova msg Mesh!";
+        loraFlashUntilMs = millis() + 3500;
+        lastActivityMs = millis();
+        if (currentScreen == SCREEN_SOPHIA && currentMood != MOOD_SPEAKING) {
+            currentMood = MOOD_CURIOUS;
+            moodResetMs = millis() + 4000;
+        }
+    }
+
     handleTouch();
     updateSophiaAnimation();
 

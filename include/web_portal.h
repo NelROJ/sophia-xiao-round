@@ -10,6 +10,7 @@
 #include "location_service.h"
 #include "weather_service.h"
 #include "radar_service.h"
+#include "lora_service.h"
 
 enum NetState : uint8_t {
     NET_IDLE = 0,
@@ -26,8 +27,12 @@ private:
     LocationService* loc     = nullptr;
     WeatherService* weather  = nullptr;
     RadarService* radar      = nullptr;
+    LoraService* lora        = nullptr;
+
     std::function<String(const String&)> chatHandler;
     std::function<void()> radarRefreshHandler;
+    std::function<bool(const String&, String&)> loraSendHandler;
+    std::function<bool(String&)> loraAnnounceHandler;
 
     NetState state          = NET_IDLE;
     uint32_t connectStartMs = 0;
@@ -59,6 +64,8 @@ private:
         server.on("/api/chat", HTTP_POST, [this]() { handleChatApi(); });
         server.on("/api/radar", HTTP_GET, [this]() { handleRadarApi(); });
         server.on("/api/radar/refresh", HTTP_POST, [this]() { handleRadarRefreshApi(); });
+        server.on("/api/lora", HTTP_GET, [this]() { handleLoraApi(); });
+        server.on("/api/lora/send", HTTP_POST, [this]() { handleLoraSendApi(); });
         server.onNotFound([this]() {
             if (state == NET_PORTAL_AP) {
                 server.sendHeader("Location", "http://192.168.4.1/", true);
@@ -131,12 +138,78 @@ private:
         handleRadarApi();
     }
 
+    void fillLoraJson(JsonDocument &doc) {
+        if (lora == nullptr) {
+            doc["ready"] = false;
+            doc["status"] = "LoRa nao iniciado";
+            return;
+        }
+        doc["ready"]      = lora->isReady();
+        doc["meshMode"]   = lora->isMeshMode();
+        doc["nodeId"]     = lora->getNodeIdHex();
+        doc["status"]     = lora->getStatus();
+        doc["freqMhz"]    = String(lora->getFreqMhz(), 3);
+        doc["sf"]         = lora->getSf();
+        doc["powerDbm"]   = lora->getPowerDbm();
+        doc["nodeName"]   = cfg ? cfg->loraNodeName : "Sophia-01";
+        doc["txCount"]    = lora->getTxCount();
+        doc["rxCount"]    = lora->getRxCount();
+        doc["airRxCount"] = lora->getAirRxCount();
+        doc["peerCount"]  = lora->getPeerCount();
+
+        JsonArray arr = doc["messages"].to<JsonArray>();
+        for (int i = 0; i < lora->getMessageCount(); i++) {
+            const LoraMessage &m = lora->getMessage(i);
+            JsonObject o = arr.add<JsonObject>();
+            o["tx"]   = m.isTx;
+            o["time"] = m.timeStr;
+            o["text"] = m.text;
+            o["rssi"] = roundf(m.rssi * 10.0f) / 10.0f;
+            o["snr"]  = roundf(m.snr * 10.0f) / 10.0f;
+        }
+    }
+
+    void handleLoraApi() {
+        JsonDocument doc;
+        fillLoraJson(doc);
+        String jsonOut;
+        serializeJson(doc, jsonOut);
+        server.send(200, "application/json; charset=utf-8", jsonOut);
+    }
+
+    void handleLoraSendApi() {
+        bool isAnnounce = (server.arg("announce") == "1");
+        bool isPing     = (server.arg("ping") == "1");
+        String msg      = server.arg("msg");
+
+        String err;
+        bool ok = false;
+
+        if (isAnnounce) {
+            if (loraAnnounceHandler) ok = loraAnnounceHandler(err);
+            else err = "Handler de anuncio indisponivel.";
+        } else {
+            if (isPing) msg = "[" + cfg->loraNodeName + "] PING";
+            if (loraSendHandler) ok = loraSendHandler(msg, err);
+            else err = "Handler LoRa indisponivel.";
+        }
+
+        JsonDocument doc;
+        doc["ok"]    = ok;
+        doc["error"] = err;
+        fillLoraJson(doc);
+
+        String jsonOut;
+        serializeJson(doc, jsonOut);
+        server.send(200, "application/json; charset=utf-8", jsonOut);
+    }
+
     void handleRoot() {
         LocationData curLoc = loc->getCurrent(*cfg);
 
         String statusBadge = "Conectando...";
         if (state == NET_CONNECTED) statusBadge = "Wi-Fi Conectado (" + WiFi.localIP().toString() + ")";
-        else if (state == NET_PORTAL_AP) statusBadge = "Portal Ativo (192.168.4.1)";
+        else if (state == NET_PORTAL_AP) statusBadge = "Portal Off-Grid Ativo (192.168.4.1)";
 
         String keyHint = cfg->geminiKey.length() > 8
             ? "Chave salva (deixe vazio para manter)"
@@ -146,7 +219,7 @@ private:
             : "Senha da rede Wi-Fi";
 
         String html;
-        html.reserve(9500);
+        html.reserve(14500);
 
         html += F(
             "<!DOCTYPE html><html lang='pt-br'><head>"
@@ -162,15 +235,19 @@ private:
             "input[type=text],input[type=password],input[type=number],textarea,select{width:100%;box-sizing:border-box;padding:10px;"
             "border-radius:8px;border:1px solid #33486b;background:#0c1322;color:#fff;font-size:0.94rem;font-family:inherit;}"
             "input[type=range]{width:100%;accent-color:#06b6d4;}"
-            ".row{display:flex;gap:10px;}.row>div{flex:1;}"
+            ".row{display:flex;gap:8px;}.row>div{flex:1;}"
             ".chk{display:flex;align-items:center;gap:8px;margin-top:10px;}"
-            "button{width:100%;padding:12px;margin-top:12px;border:0;border-radius:10px;font-size:0.95rem;"
+            "button{width:100%;padding:11px;margin-top:10px;border:0;border-radius:10px;font-size:0.92rem;"
             "font-weight:600;cursor:pointer;background:#06b6d4;color:#06121f;}"
             ".btn2{background:#1e293b;color:#e2e8f0;border:1px solid #33486b;margin-top:8px;}"
+            ".btnPink{background:#ec4899;color:#fff;}"
+            ".btnMini{padding:7px 6px;font-size:0.78rem;margin-top:6px;background:#1e293b;color:#67e8f9;border:1px solid #33486b;}"
             ".voicebox{margin-top:12px;padding:10px;border-radius:10px;background:#0c1322;border:1px solid #22324d;}"
-            "#chatlog{min-height:90px;max-height:240px;overflow-y:auto;background:#0c1322;border:1px solid #22324d;"
-            "border-radius:10px;padding:10px;margin-bottom:10px;font-size:0.92rem;line-height:1.45;}"
+            "#chatlog,#loralog{min-height:80px;max-height:220px;overflow-y:auto;background:#0c1322;border:1px solid #22324d;"
+            "border-radius:10px;padding:10px;margin-bottom:10px;font-size:0.9rem;line-height:1.45;}"
             ".u{color:#93c5fd;margin-bottom:8px;}.s{color:#67e8f9;margin-bottom:10px;}"
+            ".ltx{color:#f472b6;margin-bottom:7px;}.lrx{color:#4ade80;margin-bottom:7px;}"
+            ".lmeta{font-size:0.76rem;color:#8aa0bc;}"
             ".hint{font-size:0.78rem;color:#8aa0bc;margin-top:6px;line-height:1.4;}"
             ".tblwrap{overflow-x:auto;margin-top:8px;}"
             "table{width:100%;border-collapse:collapse;font-size:0.84rem;}"
@@ -192,6 +269,11 @@ private:
                     ", Umid " + String(w.humidity) + "%)";
         }
         html += "<br><b>Radar ADS-B:</b> Raio de " + String(cfg->radarRadiusKm) + " km";
+        html += "<br><b>Radio:</b> " + String(cfg->loraMeshMode ? "Meshtastic LongFast" : "LoRa Puro") +
+                " | " + String(cfg->loraFreqMhz, 3) + " MHz";
+        if (lora && lora->isReady()) {
+            html += " | ID " + lora->getNodeIdHex();
+        }
         html += "<br><b>Gemini:</b> " + String(cfg->geminiKey.length() > 8 ? "Chave OK (" + cfg->geminiModel + ")" : "Chave Pendente");
         html += "</div></div>";
 
@@ -225,6 +307,20 @@ private:
             );
         }
 
+        html += F(
+            "<div class='card'><h2>Radio Meshtastic / LoRa (Wio-SX1262)</h2>"
+            "<div id='loraMeta' class='meta'>Verificando radio SX1262...</div>"
+            "<div id='loralog' style='margin-top:8px'></div>"
+            "<input type='text' id='loraMsg' maxlength='160' placeholder='Mensagem para o Canal 0 (LongFast)...'>"
+            "<div class='row'>"
+            "<div><button id='loraSendBtn' class='btnPink' type='button' onclick=\"sendLora('msg')\">Enviar</button></div>"
+            "<div><button id='loraPingBtn' class='btn2' style='margin-top:10px' type='button' onclick=\"sendLora('ping')\">PING</button></div>"
+            "<div><button id='loraAnnBtn' class='btn2' style='margin-top:10px' type='button' onclick=\"sendLora('announce')\">Anunciar No</button></div>"
+            "</div>"
+            "<div id='loraFeedback' class='hint'>Meshtastic LongFast: BW 250 kHz | SF11 | CR 4/5 | SW 0x2B | Chave AQ==.</div>"
+            "</div>"
+        );
+
         html += "<form class='card' method='POST' action='/save'><h2>Configuracoes</h2>";
         html += "<label>Nome da Rede Wi-Fi (2.4 GHz)</label>";
         html += "<input type='text' name='ssid' value='" + htmlEscape(cfg->wifiSsid) + "'>";
@@ -253,11 +349,100 @@ private:
         html += "<div><label>Fuso (UTC)</label>";
         html += "<input type='number' name='tz' min='-12' max='14' value='" + String(cfg->tzOffsetHours) + "'></div></div>";
 
+        html += "<h2 style='margin-top:16px'>Parametros Meshtastic / LoRa</h2>";
+        html += "<div class='chk'><input type='checkbox' id='lmesh' name='lmesh' value='1'";
+        if (cfg->loraMeshMode) html += " checked";
+        html += "><label for='lmesh' style='margin:0'>Modo Meshtastic (LongFast - Canal 0 / AQ==)</label></div>";
+
+        html += "<label>Nome deste No (aparece no Cardputer/LILYGO)</label>";
+        html += "<input type='text' name='lnode' maxlength='16' value='" + htmlEscape(cfg->loraNodeName) + "'>";
+
+        html += "<label>Atalhos de Frequencia Meshtastic (LongFast):</label>";
+        html += "<div class='row'>"
+                "<div><button type='button' class='btnMini' onclick=\"setMeshFreq('906.875')\">US (906.875)</button></div>"
+                "<div><button type='button' class='btnMini' onclick=\"setMeshFreq('919.875')\">ANZ (919.875)</button></div>"
+                "<div><button type='button' class='btnMini' onclick=\"setMeshFreq('903.875')\">BR_902 (903.875)</button></div>"
+                "</div>";
+
+        html += "<div class='row'><div><label>Freq (MHz)</label>";
+        html += "<input type='text' id='lfreq' name='lfreq' value='" + String(cfg->loraFreqMhz, 3) + "'></div>";
+        html += "<div><label>SF (LoRa Puro)</label>";
+        html += "<input type='number' name='lsf' min='7' max='12' value='" + String(cfg->loraSf) + "'></div>";
+        html += "<div><label>Pot (dBm)</label>";
+        html += "<input type='number' name='lpwr' min='2' max='22' value='" + String(cfg->loraPowerDbm) + "'></div></div>";
+
         html += "<button type='submit'>Salvar na Placa e Reiniciar</button></form>";
 
         if (state == NET_CONNECTED) {
             html += "<form class='card' method='POST' action='/refresh-ip'>";
             html += "<button class='btn2' type='submit'>Atualizar Localizacao por IP</button></form>";
+        }
+
+        html += F(
+            "<script>"
+            "function setMeshFreq(val){"
+            "  const f=document.getElementById('lfreq');"
+            "  const c=document.getElementById('lmesh');"
+            "  if(f) f.value=val;"
+            "  if(c) c.checked=true;"
+            "}"
+            "function renderLora(j){"
+            "  const meta=document.getElementById('loraMeta');"
+            "  const log=document.getElementById('loralog');"
+            "  const ann=document.getElementById('loraAnnBtn');"
+            "  if(!meta || !log) return;"
+            "  const modeStr=j.meshMode?'MESHTASTIC LongFast':'LORA PURO SF'+j.sf;"
+            "  meta.textContent=(j.ready?modeStr:'SX1262 OFF')+' | '+j.freqMhz+' MHz | ID '+j.nodeId+' | TX:'+j.txCount+' RX:'+j.rxCount+' Pkt:'+j.airRxCount+' Nos:'+j.peerCount+' ('+j.status+')';"
+            "  if(ann) ann.style.display=j.meshMode?'block':'none';"
+            "  log.innerHTML='';"
+            "  if(!j.messages || j.messages.length===0){"
+            "    const d=document.createElement('div'); d.className='lmeta'; d.textContent='Escutando canal... Envie uma mensagem pelo Cardputer/LILYGO ou clique em Anunciar No.';"
+            "    log.appendChild(d); return;"
+            "  }"
+            "  j.messages.forEach(m=>{"
+            "    const d=document.createElement('div'); d.className=m.tx?'ltx':'lrx';"
+            "    const head=document.createElement('b'); head.textContent=(m.tx?'[TX ':'[RX ')+m.time+'] ';"
+            "    d.appendChild(head);"
+            "    d.appendChild(document.createTextNode(m.text));"
+            "    if(!m.tx){"
+            "      const sp=document.createElement('div'); sp.className='lmeta';"
+            "      sp.textContent='RSSI: '+m.rssi+' dBm | SNR: '+m.snr+' dB';"
+            "      d.appendChild(sp);"
+            "    }"
+            "    log.appendChild(d);"
+            "  });"
+            "}"
+            "async function loadLora(){"
+            "  try{const r=await fetch('/api/lora'); const j=await r.json(); renderLora(j);}catch(e){}"
+            "}"
+            "async function sendLora(kind){"
+            "  const inp=document.getElementById('loraMsg');"
+            "  const fb=document.getElementById('loraFeedback');"
+            "  const b1=document.getElementById('loraSendBtn');"
+            "  const b2=document.getElementById('loraPingBtn');"
+            "  const b3=document.getElementById('loraAnnBtn');"
+            "  const txt=inp.value.trim();"
+            "  if(kind==='msg' && !txt){fb.textContent='Digite uma mensagem antes de enviar.'; return;}"
+            "  b1.disabled=true; b2.disabled=true; if(b3) b3.disabled=true; fb.textContent='Transmitindo via SX1262...';"
+            "  try{"
+            "    let body;"
+            "    if(kind==='ping') body=new URLSearchParams({ping:'1'});"
+            "    else if(kind==='announce') body=new URLSearchParams({announce:'1'});"
+            "    else body=new URLSearchParams({msg:txt});"
+            "    const r=await fetch('/api/lora/send',{method:'POST',body});"
+            "    const j=await r.json();"
+            "    renderLora(j);"
+            "    if(j.ok){if(kind==='msg') inp.value=''; fb.textContent='Pacote transmitido com sucesso!';}"
+            "    else{fb.textContent=j.error||'Falha ao transmitir.';}"
+            "  }catch(e){fb.textContent='Erro ao comunicar com a placa.';}"
+            "  finally{b1.disabled=false; b2.disabled=false; if(b3) b3.disabled=false;}"
+            "}"
+            "loadLora();"
+            "setInterval(loadLora,3500);"
+            "</script>"
+        );
+
+        if (state == NET_CONNECTED) {
             html += F(
                 "<script>"
                 "let allVoices=[];"
@@ -420,6 +605,7 @@ private:
         }
 
         cfg->useManualLoc = server.hasArg("manloc");
+        cfg->loraMeshMode = server.hasArg("lmesh");
 
         if (server.hasArg("city")) {
             String c = server.arg("city"); c.trim();
@@ -438,6 +624,21 @@ private:
         }
         if (server.hasArg("tz")) {
             cfg->tzOffsetHours = constrain(server.arg("tz").toInt(), -12, 14);
+        }
+        if (server.hasArg("lnode")) {
+            String n = server.arg("lnode"); n.trim();
+            if (n.length() > 0) cfg->loraNodeName = n.substring(0, 16);
+        }
+        if (server.hasArg("lfreq")) {
+            String f = server.arg("lfreq"); f.replace(",", ".");
+            float fv = f.toFloat();
+            if (fv >= 862.0f && fv <= 930.0f) cfg->loraFreqMhz = fv;
+        }
+        if (server.hasArg("lsf")) {
+            cfg->loraSf = constrain(server.arg("lsf").toInt(), 7, 12);
+        }
+        if (server.hasArg("lpwr")) {
+            cfg->loraPowerDbm = constrain(server.arg("lpwr").toInt(), 2, 22);
         }
 
         saveAppConfig(*cfg);
@@ -465,14 +666,20 @@ public:
                LocationService &locSvc,
                WeatherService &weatherSvc,
                RadarService &radarSvc,
+               LoraService &loraSvc,
                std::function<String(const String&)> onChat,
-               std::function<void()> onRadarRefresh) {
+               std::function<void()> onRadarRefresh,
+               std::function<bool(const String&, String&)> onLoraSend,
+               std::function<bool(String&)> onLoraAnnounce) {
         cfg                 = &appCfg;
         loc                 = &locSvc;
         weather             = &weatherSvc;
         radar               = &radarSvc;
+        lora                = &loraSvc;
         chatHandler         = onChat;
         radarRefreshHandler = onRadarRefresh;
+        loraSendHandler     = onLoraSend;
+        loraAnnounceHandler = onLoraAnnounce;
         connectOrStartPortal();
     }
 
